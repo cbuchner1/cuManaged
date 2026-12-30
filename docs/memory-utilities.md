@@ -1,0 +1,182 @@
+# Lifetime, raw allocation, and arrays
+
+`<cu_managed/memory>` contains the lifetime helpers, explicitly selected raw
+allocation policies, runtime-sized arrays, and alignment diagnostics.
+
+## Object lifetime
+
+```cpp
+auto allocation = cu_managed::allocate_raw(sizeof(int));
+int* value = static_cast<int*>(allocation.get());
+cu_managed::construct_at(value, 42);       // value-initialized construction
+cu_managed::destroy_at(value);
+cu_managed::deallocate_raw(allocation);
+```
+
+- `construct_at(p, args...)` performs placement construction. With no
+  arguments it value-initializes (`T()`).
+- `default_construct_at(p)` performs default-initialization (`T`). For trivial
+  types such as `int`, that leaves the storage uninitialized; this is the
+  primitive container storage needs.
+- `destroy_at(p)` calls the destructor.
+- `destroy_range(first, last)` destroys `[first, last)`.
+- `relocate_construct(destination, source)` moves when that preserves the
+  strong exception guarantee, otherwise copies.
+
+All are `__host__ __device__`.
+
+## Which allocation should I use?
+
+| Need | API |
+|---|---|
+| Host-only, require the managed heap | `host::allocate` |
+| Host/device, explicit fallback policy | `allocate_raw<allocation_fallback>` / `raw_allocation` |
+| RAII owner for raw bytes | `managed_raw_allocation` / `make_managed_raw_allocation` |
+| Raw bytes, non-throwing host layer | `try_allocate` / `try_deallocate` |
+| Raw element storage with a runtime count | `allocate_raw_array` / `deallocate_raw_array` |
+| RAII raw element storage | `managed_raw_array<T, fallback>` |
+| Shared constructed array | `make_managed_shared<T[]>(count)` |
+| Scalar shared ownership | `make_managed_shared<T>` / `make_managed_intrusive<T>` |
+| Host-owned scalar lifetime | `make_host_unique<T>` |
+| Containers | `stl_allocator<T>` or the array/raw primitives above |
+
+`allocate_raw` is the host/device bridge; host-only APIs are for code that
+never compiles CUDA. Device allocation has no malloc fallback.
+
+## Raw allocation policies
+
+```cpp
+auto allocation = cu_managed::allocate_raw<
+    cu_managed::allocation_fallback::host_malloc>(bytes, alignof(int));
+cu_managed::deallocate_raw(allocation);
+```
+
+| Policy | Host | Device |
+|---|---|---|
+| `allocation_fallback::host_malloc` | Managed heap if active, otherwise `malloc`/`aligned_alloc` | Managed heap; no device fallback |
+| `allocation_fallback::none` | Managed heap only; throws if unavailable | Managed heap; failure traps |
+| `allocation_fallback::host_only` | Always host allocation; works in the CPU-only package | Traps; host-only policy |
+
+`allocate_raw` throws `std::bad_alloc` on host failure for all policies;
+device failure traps. Zero bytes are rounded to one byte.
+
+The pointer-only `allocate_bytes`/`deallocate_bytes` and
+`host::allocate_or_malloc`/`deallocate_or_free` compatibility APIs were removed
+in 0.7.0. Use `allocate_raw`/`deallocate_raw` or `managed_raw_allocation`,
+which carry provenance. Object host-fallback release uses an internal
+arena-ownership check, but pointers still require the owning heap to outlive
+managed allocations.
+
+`is_supported_allocation_v<T, Fallback>` reports the compile-time alignment
+contract for the selected object-allocation policy. `none` and `host_malloc`
+are limited by `heap_config::dataAlignment`; `host_only` can use larger host
+alignments through `aligned_alloc`. `is_heap_aligned_v<T>` is the `none`-policy
+shorthand. Raw allocations are not subject to this object-policy bound; see
+below.
+
+### Provenance-aware allocation
+
+```cpp
+auto allocation =
+    cu_managed::allocate_raw<cu_managed::allocation_fallback::host_malloc>(
+        bytes, alignof(T));
+// allocation.pointer, allocation.source
+cu_managed::deallocate_raw(allocation);
+```
+
+`managed_raw_allocation` is a move-only RAII owner of a `raw_allocation`. Its
+destructor releases through the recorded source; `release()` transfers the
+`raw_allocation` to the caller. This is the recommended owner when a raw
+allocation may cross heap initialization or destruction.
+
+A host-malloc-backed owner must be destroyed on the host: `deallocate_raw`
+traps if a `host_malloc` allocation reaches the device path. Do not move such
+an owner across the host/device boundary. `reset(raw_allocation)` releases a
+different allocation before adopting the new one; if the pointer is unchanged,
+it only updates the recorded source, so pointer/source pairs must describe the
+same allocation.
+
+`raw_allocation` records whether the pointer came from the managed heap, host
+allocation, or an over-aligned managed allocation
+(`allocation_source::managed_heap_aligned`). `deallocate_raw` uses that record
+rather than the current heap state, so a host-fallback allocation can still be
+released after the heap is initialized or destroyed. Managed allocations,
+including over-aligned ones, still require the managed heap to outlive them.
+
+`allocate_raw` accepts an optional alignment (default 1). The alignment must be
+a nonzero power of two. For `none` and `host_malloc` with an active managed
+heap, requests above `heap_config::dataAlignment` are supported by
+over-allocating storage, aligning the returned pointer, and storing the
+heap-owned base pointer in a hidden header immediately before the returned
+pointer. Those allocations report `allocation_source::managed_heap_aligned`;
+`deallocate_raw` recovers the base pointer and returns it to the heap. This is
+available on both host and device and supports cross host/device deallocation.
+Requests at or below the heap alignment keep the ordinary managed source and
+layout.
+
+With no active heap, `host_malloc` uses `malloc` for alignments up to
+`alignof(std::max_align_t)` and `aligned_alloc` for larger alignments;
+`host_only` always uses that host path. The reported source is recorded as
+`host_malloc`, which is the raw-allocation source used by both host paths.
+Over-aligned managed allocations add allocator and header overhead, so callers
+should request wider alignment only when it provides a cache-line or SIMD
+benefit.
+
+## Runtime arrays
+
+### Raw uninitialized storage
+
+```cpp
+auto storage = cu_managed::make_managed_raw_array<int>(count);
+cu_managed::construct_at(storage.data(), 42);
+// ...
+cu_managed::destroy_range(storage.data(), storage.data() + storage.size());
+```
+
+`managed_raw_allocation` owns raw bytes; use `managed_raw_array<T, fallback>`
+when the allocation is typed element storage with a runtime count.
+
+`managed_raw_array<T, allocation_fallback>` is a move-only unique owner of
+uninitialized storage and delegates its lifetime to `managed_raw_allocation`.
+It provides `data()`, `size()`, `empty()`, `release()`, `reset()`, and
+`swap()`. The default policy is `allocation_fallback::none`
+(strict managed heap); use `managed_raw_array<T, allocation_fallback::host_malloc>`
+for managed-or-host fallback, or `managed_raw_array<T,
+allocation_fallback::host_only>` for guaranteed host storage (including the
+CPU-only package and over-aligned host types). It passes `alignof(T)` to the
+raw allocator, so over-aligned element types work with managed and host
+fallback storage; aligned host fallback storage uses `aligned_alloc`.
+`release()` returns a provenance-carrying `raw_allocation`, not a bare pointer,
+so the released pointer can be destroyed through `deallocate_raw`.
+
+### Shared constructed arrays
+
+```cpp
+auto values = cu_managed::make_managed_shared<int[]>(count);
+values[0] = 7;
+auto copy = values;
+cu_managed::managed_weak_ptr<int[]> weak = values;
+```
+
+`managed_shared_ptr<T[]>` and `managed_weak_ptr<T[]>` are array
+specializations. `make_managed_shared<T[]>(count)` default-constructs the
+elements, tracks their lifetime with the shared control block, and supports
+host/device reference counting like the scalar form. Bounded arrays such as
+`int[3]` are intentionally rejected; use an unbounded array type with a runtime
+count.
+
+`managed_raw_array` is the right primitive when a container needs uninitialized
+storage until it constructs elements itself.
+
+## Alignment diagnostics
+
+```cpp
+static_assert(cu_managed::is_heap_aligned_v<T>);
+```
+
+`is_heap_aligned_v<T>` / `is_heap_aligned<T>()` report whether `alignof(T)` fits
+the configured heap alignment. Managed allocation helpers reject over-aligned
+object types with compile-time diagnostics where possible. Raw allocation and
+`managed_raw_array` support over-aligned storage through
+`allocation_source::managed_heap_aligned`; the over-alignment is carried by the
+raw allocation, not by the containing object type.
