@@ -1,0 +1,317 @@
+// SPDX-License-Identifier: MIT
+//
+// Copyright (C) 2026 Christian Buchner
+
+#pragma once
+
+// Explicit raw-allocation policy for host/device code. Host fallback is
+// selected by the template argument; it never silently changes on device.
+
+#include <cu_managed/allocation_policy.hpp>
+#include <cu_managed/host.hpp>
+
+#if defined(__CUDACC__)
+#include <cu_managed/global_heap.cuh>
+#endif
+
+#include <cstddef>
+#include <cstdlib>
+#include <cstdint>
+#include <new>
+
+#if !defined(__CUDACC__)
+#ifndef __host__
+#define __host__
+#endif
+#ifndef __device__
+#define __device__
+#endif
+#endif
+
+namespace cu_managed
+{
+  /** Origin of a raw pointer, used to select the matching deallocation. */
+  enum class allocation_source
+  {
+    managed_heap,
+    host_malloc,
+    managed_heap_aligned
+  };
+
+  /**
+   * A pointer together with the source that must release it.
+   *
+   * Unlike the pointer-only helpers, deallocation does not infer the source
+   * from current heap state. The handle is trivially copyable and is returned
+   * by allocate_raw() and managed_raw_allocation::release().
+   */
+  struct raw_allocation
+  {
+    void* pointer = nullptr;
+    allocation_source source = allocation_source::managed_heap;
+
+    __host__ __device__ explicit operator bool() const noexcept
+    {
+      return pointer != nullptr;
+    }
+
+    __host__ __device__ void* get() const noexcept
+    {
+      return pointer;
+    }
+  };
+
+  namespace detail
+  {
+    // Over-aligned managed allocations carry the heap-owned base pointer in
+    // the bytes immediately before the aligned pointer. The allocation source
+    // identifies this layout, so ordinary managed pointers never inspect it.
+    inline constexpr std::size_t raw_alignment_header_size = sizeof(void*);
+
+    __host__ __device__ inline raw_allocation allocate_overaligned_raw(
+        std::size_t bytes, std::size_t alignment)
+    {
+      const std::size_t total =
+          bytes + alignment + raw_alignment_header_size;
+#if defined(__CUDA_ARCH__)
+      char* base = static_cast<char*>(cu_managed::allocate(total));
+#else
+      char* base = static_cast<char*>(cu_managed::host::allocate(total));
+#endif
+      const std::uintptr_t candidate =
+          reinterpret_cast<std::uintptr_t>(base) +
+          raw_alignment_header_size;
+      const std::uintptr_t aligned_address =
+          (candidate + alignment - 1) &
+          ~(static_cast<std::uintptr_t>(alignment) - 1);
+      char* aligned = reinterpret_cast<char*>(aligned_address);
+      *reinterpret_cast<void**>(aligned - raw_alignment_header_size) = base;
+      return {aligned, allocation_source::managed_heap_aligned};
+    }
+
+    __host__ __device__ inline void* managed_allocation_base(
+        const raw_allocation& allocation) noexcept
+    {
+      if(allocation.source == allocation_source::managed_heap_aligned)
+      {
+        return *reinterpret_cast<void**>(
+            static_cast<char*>(allocation.pointer) -
+            raw_alignment_header_size);
+      }
+      return allocation.pointer;
+    }
+  } // namespace detail
+
+  /**
+   * Allocate raw storage and record its source.
+   *
+   * The alignment must be a nonzero power of two. Host fallback uses aligned
+   * host allocation when necessary. Managed allocations whose requested
+   * alignment exceeds heap_config::dataAlignment use a hidden base-pointer
+   * header and return allocation_source::managed_heap_aligned; invalid
+   * alignments throw on the host and trap on the device.
+   */
+  template<allocation_fallback Fallback = allocation_fallback::host_malloc>
+  __host__ __device__ raw_allocation allocate_raw(
+      std::size_t bytes, std::size_t alignment = 1)
+  {
+    if(bytes == 0)
+      bytes = 1;
+    const bool valid_alignment =
+        alignment != 0 && (alignment & (alignment - 1)) == 0;
+    const std::size_t max_size = static_cast<std::size_t>(-1);
+    const bool valid_allocation_size =
+        alignment <= max_size - detail::raw_alignment_header_size &&
+        bytes <= max_size - detail::raw_alignment_header_size - alignment;
+#if defined(__CUDA_ARCH__)
+    if constexpr(Fallback == allocation_fallback::host_only)
+      __trap();
+    if(!valid_alignment || !valid_allocation_size)
+      __trap();
+    if(alignment <= heap_config::dataAlignment)
+      return {cu_managed::allocate(bytes), allocation_source::managed_heap};
+    return detail::allocate_overaligned_raw(bytes, alignment);
+#else
+    if(!valid_alignment || !valid_allocation_size)
+      throw std::bad_alloc();
+
+    auto host_fallback = [&]() -> raw_allocation {
+      void* pointer = nullptr;
+      if(alignment <= alignof(std::max_align_t))
+      {
+        pointer = std::malloc(bytes);
+      }
+      else
+      {
+        // aligned_alloc requires a size that is a multiple of alignment.
+        const std::size_t remainder = bytes % alignment;
+        const std::size_t rounded =
+            remainder == 0 ? bytes : bytes + (alignment - remainder);
+        if(rounded < bytes)
+          return {};
+        pointer = std::aligned_alloc(alignment, rounded);
+      }
+      if(pointer == nullptr)
+        return {};
+      return {pointer, allocation_source::host_malloc};
+    };
+
+    if constexpr(Fallback == allocation_fallback::host_only)
+    {
+      raw_allocation allocation = host_fallback();
+      if(!allocation)
+        throw std::bad_alloc();
+      return allocation;
+    }
+    else if constexpr(Fallback == allocation_fallback::host_malloc)
+    {
+      if(!cu_managed::host::heapInitialized())
+      {
+        raw_allocation allocation = host_fallback();
+        if(!allocation)
+          throw std::bad_alloc();
+        return allocation;
+      }
+      if(alignment > heap_config::dataAlignment)
+        return detail::allocate_overaligned_raw(bytes, alignment);
+      return {cu_managed::host::allocate(bytes),
+              allocation_source::managed_heap};
+    }
+    else
+    {
+      if(alignment > heap_config::dataAlignment)
+        return detail::allocate_overaligned_raw(bytes, alignment);
+      return {cu_managed::host::allocate(bytes),
+              allocation_source::managed_heap};
+    }
+#endif
+  }
+  /** Release a raw allocation using its recorded source. */
+  __host__ __device__ inline void deallocate_raw(raw_allocation allocation) noexcept
+  {
+    if(allocation.pointer == nullptr)
+      return;
+#if defined(__CUDA_ARCH__)
+    if(allocation.source == allocation_source::host_malloc)
+    {
+      __trap();
+    }
+    cu_managed::deallocate(detail::managed_allocation_base(allocation));
+#else
+    if(allocation.source == allocation_source::host_malloc)
+      std::free(allocation.pointer);
+    else
+      cu_managed::host::deallocate(detail::managed_allocation_base(allocation));
+#endif
+  }
+
+  /**
+   * RAII owner for a raw allocation.
+   *
+   * It keeps the provenance record and releases through deallocate_raw() when
+   * it goes out of scope. The owner is move-only. A host_malloc-backed owner
+   * must be destroyed on the host; deallocate_raw() traps on the device if a
+   * host allocation reaches it.
+   */
+  class managed_raw_allocation
+  {
+  public:
+    __host__ __device__ managed_raw_allocation() noexcept {}
+
+    __host__ __device__ explicit managed_raw_allocation(
+        raw_allocation allocation) noexcept
+        : allocation_(allocation)
+    {
+    }
+
+    managed_raw_allocation(const managed_raw_allocation&) = delete;
+    managed_raw_allocation& operator=(const managed_raw_allocation&) = delete;
+
+    __host__ __device__ managed_raw_allocation(
+        managed_raw_allocation&& other) noexcept
+        : allocation_(other.allocation_)
+    {
+      other.allocation_ = {};
+    }
+
+    __host__ __device__ managed_raw_allocation& operator=(
+        managed_raw_allocation&& other) noexcept
+    {
+      if(this != &other)
+      {
+        reset();
+        allocation_ = other.allocation_;
+        other.allocation_ = {};
+      }
+      return *this;
+    }
+
+    __host__ __device__ ~managed_raw_allocation()
+    {
+      reset();
+    }
+
+    __host__ __device__ void* get() const noexcept
+    {
+      return allocation_.pointer;
+    }
+
+    __host__ __device__ allocation_source source() const noexcept
+    {
+      return allocation_.source;
+    }
+
+    __host__ __device__ explicit operator bool() const noexcept
+    {
+      return allocation_.pointer != nullptr;
+    }
+
+    __host__ __device__ raw_allocation release() noexcept
+    {
+      raw_allocation result = allocation_;
+      allocation_ = {};
+      return result;
+    }
+
+    /** Adopt a different allocation, releasing the old one first. If the
+     * pointer is unchanged, only the recorded source is updated; pointer and
+     * source must describe the same allocation. */
+    __host__ __device__ void reset(raw_allocation allocation) noexcept
+    {
+      if(allocation_.pointer == allocation.pointer)
+      {
+        allocation_ = allocation;
+        return;
+      }
+      reset();
+      allocation_ = allocation;
+    }
+
+    __host__ __device__ void reset() noexcept
+    {
+      if(allocation_.pointer != nullptr)
+      {
+        deallocate_raw(allocation_);
+        allocation_ = {};
+      }
+    }
+
+    __host__ __device__ void swap(managed_raw_allocation& other) noexcept
+    {
+      raw_allocation allocation = allocation_;
+      allocation_ = other.allocation_;
+      other.allocation_ = allocation;
+    }
+
+  private:
+    raw_allocation allocation_;
+  };
+
+  /** Allocate raw storage and return it in an RAII owner. */
+  template<allocation_fallback Fallback = allocation_fallback::host_malloc>
+  __host__ __device__ managed_raw_allocation make_managed_raw_allocation(
+      std::size_t bytes, std::size_t alignment = 1)
+  {
+    return managed_raw_allocation(allocate_raw<Fallback>(bytes, alignment));
+  }
+} // namespace cu_managed

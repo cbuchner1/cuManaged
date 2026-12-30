@@ -1,0 +1,300 @@
+// SPDX-License-Identifier: MIT
+//
+// Copyright (C) 2012 Institute for Computer Graphics and Vision,
+//                    Graz University of Technology
+// Copyright (C) 2014 Institute of Radiation Physics,
+//                    Helmholtz-Zentrum Dresden - Rossendorf
+//
+// cuManaged modifications:
+// SPDX-FileContributor: 2026 Christian Buchner
+
+/*
+  ScatterAlloc: Massively Parallel Dynamic Memory Allocation for the GPU.
+  http://www.icg.tugraz.at/project/mvp
+
+  Copyright (C) 2012 Institute for Computer Graphics and Vision,
+                     Graz University of Technology
+
+  Author(s):  Markus Steinberger - steinberger ( at ) icg.tugraz.at
+              Michael Kenzel - kenzel ( at ) icg.tugraz.at
+
+  Permission is hereby granted, free of charge, to any person obtaining a copy
+  of this software and associated documentation files (the "Software"), to deal
+  in the Software without restriction, including without limitation the rights
+  to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+  copies of the Software, and to permit persons to whom the Software is
+  furnished to do so, subject to the following conditions:
+
+  The above copyright notice and this permission notice shall be included in
+  all copies or substantial portions of the Software.
+
+  THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+  IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+  FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+  AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+  LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+  OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+  THE SOFTWARE.
+*/
+
+#pragma once
+
+#include <cu_managed/cuda_error.cuh>
+#include <cu_managed/atomic.cuh>
+#ifndef __CUDA_ARCH__
+#include <atomic>
+#endif
+
+
+#ifndef __CUDACC__
+
+// Host fallbacks for CUDA specific functionality
+static constexpr int warpSize = 32;
+
+#else
+
+// System Wide Atomics for host and device. These are compatibility wrappers
+// around the public system_atomic_ref facade.
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wempty-body"
+
+template<typename T>
+inline T __host__ __device__ SWatomicAdd(T* address, T val)
+{
+  cu_managed::system_atomic_ref<T, false> ref(*address);
+  return ref.fetch_add(val);
+}
+template<typename T>
+inline T __host__ __device__ SWatomicSub(T* address, T val)
+{
+  cu_managed::system_atomic_ref<T, false> ref(*address);
+  return ref.fetch_sub(val);
+}
+template<typename T>
+inline T __host__ __device__ SWatomicExch(T* address, T val)
+{
+  cu_managed::system_atomic_ref<T, false> ref(*address);
+  return ref.exchange(val);
+}
+template<typename T>
+inline T __host__ __device__ SWatomicCAS(T* address, T compare, T val)
+{
+  cu_managed::system_atomic_ref<T, false> ref(*address);
+  T expected = compare;
+  ref.compare_exchange_strong(expected, val);
+  return expected;
+}
+template<typename T>
+inline T __host__ __device__ SWatomicAnd(T* address, T val)
+{
+  cu_managed::system_atomic_ref<T, false> ref(*address);
+  return ref.fetch_and(val);
+}
+template<typename T>
+inline T __host__ __device__ SWatomicOr(T* address, T val)
+{
+  cu_managed::system_atomic_ref<T, false> ref(*address);
+  return ref.fetch_or(val);
+}
+template<typename T>
+inline T __host__ __device__ SWatomicMax(T* address, T val)
+{
+  cu_managed::system_atomic_ref<T, false> ref(*address);
+  return ref.fetch_max(val);
+}
+template<typename T>
+inline T __host__ __device__ SWatomicMin(T* address, T val)
+{
+  cu_managed::system_atomic_ref<T, false> ref(*address);
+  return ref.fetch_min(val);
+}
+
+template<typename T>
+inline T __host__ __device__ SWatomicLoad(T* address)
+{
+  cu_managed::system_atomic_ref<T, false> ref(*address);
+  return ref.load();
+}
+
+inline __host__ __device__ void SWthreadfence_system()
+{
+  cu_managed::system_fence();
+}
+
+inline __host__ __device__ int SWffs(unsigned int x)
+{
+#ifdef __CUDA_ARCH__
+  return __ffs(x);
+#else
+  return x ? __builtin_ffs(x) : 0;
+#endif
+}
+
+inline __host__ __device__ int SWpopc(unsigned int x)
+{
+#ifdef __CUDA_ARCH__
+  return __popc(x);
+#else
+  return __builtin_popcount(x);
+#endif
+}
+
+#pragma clang diagnostic pop
+#endif
+
+#ifndef __CUDA_ARCH__
+inline void __threadfence_system() { std::atomic_thread_fence(std::memory_order_seq_cst); }
+inline void __threadfence_block()  { std::atomic_thread_fence(std::memory_order_seq_cst); }
+
+inline int __ffs(unsigned int x){ return x ? __builtin_ffs(x) : 0; }
+inline int __popc(unsigned int x){ return __builtin_popcount(x); }
+
+#define warp_serial for (int __only = 0; __only < 1; ++__only)
+#else
+#define warp_serial                                    \
+  for (uint __mask = __ballot_sync(__activemask(), 1), \
+            __num = __popc(__mask),                    \
+            __lanemask = cu_managed::detail::lanemask_lt(),      \
+            __local_id = __popc(__lanemask & __mask),  \
+            __active = 0;                              \
+       __active < __num;                               \
+       ++__active, __syncwarp(__mask))                 \
+    if (__active == __local_id)
+#endif
+
+
+namespace cu_managed
+{
+  namespace detail
+  {
+
+  template<int PSIZE>
+  class __PointerEquivalent
+  {
+  public:
+    typedef unsigned int type;
+  };
+  template<>
+  class __PointerEquivalent<8>
+  {
+  public:
+    typedef unsigned long long int type;
+  };
+
+  typedef __PointerEquivalent<sizeof(char*)>::type PointerEquivalent;
+
+
+  __host__ __device__ inline uint laneid()
+  {
+#ifdef __CUDA_ARCH__
+    uint mylaneid;
+    asm("mov.u32 %0, %%laneid;" : "=r" (mylaneid));
+    return mylaneid;
+#else
+    return 0u;
+#endif
+  }
+
+  __host__ __device__ inline uint warpid()
+  {
+#ifdef __CUDA_ARCH__
+    uint mywarpid;
+    asm("mov.u32 %0, %%warpid;" : "=r" (mywarpid));
+    return mywarpid;
+#else
+    return 0u;
+#endif
+}
+  __host__ __device__ inline uint nwarpid()
+  {
+#ifdef __CUDA_ARCH__
+    uint mynwarpid;
+    asm("mov.u32 %0, %%nwarpid;" : "=r" (mynwarpid));
+    return mynwarpid;
+#else
+    return 1u;
+#endif
+  }
+
+  __host__ __device__ inline uint smid()
+  {
+#ifdef __CUDA_ARCH__
+    uint mysmid;
+    asm("mov.u32 %0, %%smid;" : "=r" (mysmid));
+    return mysmid;
+#else
+    return 0u;
+#endif
+  }
+
+  __host__ __device__ inline uint nsmid()
+  {
+#ifdef __CUDA_ARCH__
+    uint mynsmid;
+    asm("mov.u32 %0, %%nsmid;" : "=r" (mynsmid));
+    return mynsmid;
+#else
+    return 1u;
+#endif
+  }
+
+  __host__ __device__ inline uint lanemask()
+  {
+#ifdef __CUDA_ARCH__
+    uint lanemask;
+    asm("mov.u32 %0, %%lanemask_eq;" : "=r" (lanemask));
+    return lanemask;
+#else
+    return 0xffffffffu;
+#endif
+  }
+
+  __host__ __device__ inline uint lanemask_le()
+  {
+#ifdef __CUDA_ARCH__
+    uint lanemask;
+    asm("mov.u32 %0, %%lanemask_le;" : "=r" (lanemask));
+    return lanemask;
+#else
+    return 0xffffffffu;
+#endif
+  }
+
+  __host__ __device__ inline uint lanemask_lt()
+  {
+#ifdef __CUDA_ARCH__
+    uint lanemask;
+    asm("mov.u32 %0, %%lanemask_lt;" : "=r" (lanemask));
+    return lanemask;
+#else
+    return 0xffffffffu;
+#endif
+  }
+
+  __host__ __device__ inline uint lanemask_ge()
+  {
+#ifdef __CUDA_ARCH__
+    uint lanemask;
+    asm("mov.u32 %0, %%lanemask_ge;" : "=r" (lanemask));
+    return lanemask;
+#else
+    return 0xffffffffu;
+#endif
+  }
+
+  __host__ __device__ inline uint lanemask_gt()
+  {
+#ifdef __CUDA_ARCH__
+    uint lanemask;
+    asm("mov.u32 %0, %%lanemask_gt;" : "=r" (lanemask));
+    return lanemask;
+#else
+    return 0xffffffffu;
+#endif
+  }
+
+  template<class T>
+  __host__ __device__ inline T divup(T a, T b) { return (a + b - 1)/b; }
+
+  } // namespace detail
+} // namespace cu_managed
