@@ -21,6 +21,21 @@
       }
     },
     {
+      "name": "nvcc-gcc",
+      "displayName": "GCC C++ with nvcc as CUDA compiler",
+      "binaryDir": "${sourceDir}/build/nvcc-gcc",
+      "cacheVariables": {
+        "CMAKE_C_COMPILER": "gcc",
+        "CMAKE_CXX_COMPILER": "g++",
+        "CMAKE_CUDA_COMPILER": "nvcc",
+        "CMAKE_CUDA_HOST_COMPILER": "g++",
+        "CMAKE_BUILD_TYPE": "RelWithDebInfo",
+        "CMAKE_CUDA_ARCHITECTURES": "70",
+        "CU_MANAGED_BUILD_TESTS": "ON",
+        "CU_MANAGED_BUILD_EXAMPLES": "ON"
+      }
+    },
+    {
       "name": "nvcc",
       "displayName": "Clang C++ with nvcc as CUDA compiler",
       "binaryDir": "${sourceDir}/build/nvcc",
@@ -46,6 +61,11 @@
       "name": "nvcc",
       "configurePreset": "nvcc",
       "jobs": 2
+    },
+    {
+      "name": "nvcc-gcc",
+      "configurePreset": "nvcc-gcc",
+      "jobs": 2
     }
   ],
   "testPresets": [
@@ -62,6 +82,16 @@
     {
       "name": "nvcc",
       "configurePreset": "nvcc",
+      "output": {
+        "outputOnFailure": true
+      },
+      "execution": {
+        "jobs": 1
+      }
+    },
+    {
+      "name": "nvcc-gcc",
+      "configurePreset": "nvcc-gcc",
       "output": {
         "outputOnFailure": true
       },

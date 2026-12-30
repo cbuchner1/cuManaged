@@ -166,13 +166,18 @@ ctest --preset clang --output-on-failure
 cmake --preset nvcc
 cmake --build --preset nvcc
 ctest --preset nvcc --output-on-failure
+
+# GCC C++20 host code with nvcc as the CUDA compiler
+cmake --preset nvcc-gcc
+cmake --build --preset nvcc-gcc
+ctest --preset nvcc-gcc --output-on-failure
 ```
 
-The build directories are `build/clang` and `build/nvcc`. The `nvcc` preset uses
-`g++` as nvcc's host compiler; adjust `CMAKE_CUDA_HOST_COMPILER` in
-`CMakePresets.json` if a different host compiler is required. Both
-configurations use C++20 because the tested CUDA 12.9 nvcc supports up to
-`-std=c++20`.
+The build directories are `build/clang`, `build/nvcc`, and
+`build/nvcc-gcc`. The `nvcc` and `nvcc-gcc` presets use `g++` as nvcc's host
+compiler; adjust `CMAKE_CUDA_HOST_COMPILER` in `CMakePresets.json` if a
+different host compiler is required. All configurations use C++20 because the
+tested CUDA 12.9 nvcc supports up to `-std=c++20`.
 
 A plain configure without a preset defaults to clang:
 

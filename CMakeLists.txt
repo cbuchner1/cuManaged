@@ -8,6 +8,21 @@
 
 cmake_minimum_required(VERSION 3.20)
 
+option(CU_MANAGED_HOST_ONLY
+  "Configure only the C++ host package without CUDA" OFF)
+
+# The host-only entry point mirrors CU_LAUNCH_HOST_ONLY: downstream projects
+# can fetch the cuManaged repository root and expose cu_managed_host::host_only
+# without knowing about the separate host/ subproject.
+if(CU_MANAGED_HOST_ONLY)
+  set(CMAKE_CXX_STANDARD 20)
+  set(CMAKE_CXX_STANDARD_REQUIRED ON)
+  project(cuManaged VERSION 0.7.6 LANGUAGES CXX)
+  include(CTest)
+  add_subdirectory(host)
+  return()
+endif()
+
 # Defaults for a plain configure. CMake presets override these per build tree.
 if(NOT CMAKE_C_COMPILER)
   set(CMAKE_C_COMPILER clang)
@@ -33,16 +48,27 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CUDA_STANDARD 20)
 set(CMAKE_CUDA_STANDARD_REQUIRED ON)
 
-project(cuManaged VERSION 0.7.5 LANGUAGES CUDA CXX)
+project(cuManaged VERSION 0.7.6 LANGUAGES CUDA CXX)
 
 find_package(CUDAToolkit REQUIRED)
 
-# clang is used for C++ and may be used for CUDA; nvcc is supported as the CUDA
-# compiler. Configuration-specific settings live in CMakePresets.json.
-if(NOT CMAKE_CXX_COMPILER_ID STREQUAL "Clang" OR CMAKE_CXX_COMPILER_VERSION VERSION_LESS 20)
+# C++ and CUDA host code may be compiled by Clang 20+ or GCC 11+; the CUDA
+# compiler can be clang++ (20+) or nvcc. Configuration-specific settings live
+# in CMakePresets.json.
+set(_cu_managed_cxx_supported FALSE)
+if(CMAKE_CXX_COMPILER_ID STREQUAL "Clang" AND
+   CMAKE_CXX_COMPILER_VERSION VERSION_GREATER_EQUAL 20)
+  set(_cu_managed_cxx_supported TRUE)
+elseif(CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND
+       CMAKE_CXX_COMPILER_VERSION VERSION_GREATER_EQUAL 11)
+  set(_cu_managed_cxx_supported TRUE)
+endif()
+if(NOT _cu_managed_cxx_supported)
   message(FATAL_ERROR
-    "clang 20 or newer is required for C++. Found "
-    "${CMAKE_CXX_COMPILER_ID} ${CMAKE_CXX_COMPILER_VERSION} at ${CMAKE_CXX_COMPILER}.")
+    "cuManaged CUDA source builds require Clang 20+ or GCC 11+ as "
+    "CMAKE_CXX_COMPILER. Found ${CMAKE_CXX_COMPILER_ID} "
+    "${CMAKE_CXX_COMPILER_VERSION} at ${CMAKE_CXX_COMPILER}. Host-only "
+    "builds use -DCU_MANAGED_HOST_ONLY=ON and also accept GCC or Clang.")
 endif()
 if(CMAKE_CUDA_COMPILER_ID STREQUAL "Clang")
   if(CMAKE_CUDA_COMPILER_VERSION VERSION_LESS 20)

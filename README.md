@@ -70,9 +70,11 @@ See [Managed smart pointers](docs/managed-smart-pointers.md) for requirements, a
   `cu_managed::runtime` for the application headers (`heap.cuh`, `launch.cuh`,
   `main.cuh`, `pinned_thread.cuh`). Applications opt into global device
   `new`/`delete` by including `<cu_managed/heap.cuh>` from the runtime component.
-- CPU-only clients can consume the standalone `cu_managed_host` package
+- CPU-only clients can consume the `cu_managed_host` package
   (`cu_managed_host::host_only`) without CUDA; its installed header set is
-  curated to host-safe headers; see
+  curated to host-safe headers. The repository root can be configured with
+  `-DCU_MANAGED_HOST_ONLY=ON`, which exposes the same host target without
+  requiring a separate `SOURCE_SUBDIR host`; see
   [CMake integration](docs/cmake-integration.md#host-only-package).
 
 See [Memory utilities](docs/memory-utilities.md) and
@@ -170,8 +172,9 @@ cmake --build --preset nvcc
 ctest --preset nvcc --output-on-failure
 ```
 
-The Clang configuration uses `--preset clang`. See [Testing](docs/testing.md)
-and [CMake integration](docs/cmake-integration.md) for prerequisites and
+The Clang configuration uses `--preset clang`; the GCC/nvcc configuration uses
+`--preset nvcc-gcc`. See [Testing](docs/testing.md) and
+[CMake integration](docs/cmake-integration.md) for prerequisites and
 installation.
 
 ## Examples
@@ -197,10 +200,20 @@ The original TU Graz test and benchmarking suite is not available; the
 parameterized suite described in [Testing](docs/testing.md) is the current
 correctness and stress test set for this fork.
 
-The C++ compiler must be clang 20 or newer. The CUDA compiler can be clang 20+
-or nvcc; both are exercised by the `clang` and `nvcc` presets. The tested nvcc
-is CUDA 12.9, which supports C++20 (not C++23). A plain configure defaults to
-clang; use the presets (or pass `CMAKE_CUDA_COMPILER` explicitly) to choose nvcc.
+Compiler matrix:
+
+- **CUDA source build:** `CMAKE_CXX_COMPILER` must be Clang 20+ or GCC 11+.
+  The CUDA compiler can be Clang 20+ or nvcc. The `clang`, `nvcc` (Clang C++
+  with nvcc), and `nvcc-gcc` (GCC C++ with nvcc) presets exercise the maintained
+  combinations. The tested nvcc is CUDA 12.9, which supports C++20 (not C++23).
+- **Host-only source/package build:** GCC 11+ or Clang 20+, with no CUDA
+  Toolkit.
+- **Installed packages** can be consumed by downstream projects using a
+  supported consumer compiler; installed package consumption is independent of
+  which supported compiler produced the package.
+
+A plain CUDA configure defaults to Clang; use the presets (or pass
+`CMAKE_CXX_COMPILER`/`CMAKE_CUDA_COMPILER` explicitly) to choose GCC/nvcc.
 
 
 ## Possible Future Improvements

@@ -12,7 +12,7 @@ Use it from a parent project:
 
 ```cmake
 add_subdirectory(external/cuManaged)
-# or: find_package(cu_managed 0.7.5 EXACT CONFIG REQUIRED)
+# or: find_package(cu_managed 0.7.6 EXACT CONFIG REQUIRED)
 ```
 
 When added as a subdirectory, cuManaged does not build its tests or
@@ -120,7 +120,7 @@ fallback to a default configuration for a configured target.
 
 `<cu_managed/host.hpp>` and `cu_managed::host` operate on the **global** heap
 only. The public API does not expose local heap instances; the local-heap API
-and its associated `_on` helpers were removed in 0.7.5. Use the global heap
+and its associated `_on` helpers were removed in 0.7.6. Use the global heap
 lifecycle and allocation helpers in CUDA translation units.
 
 `LARGE_ALLOCATIONS` is on by default. It widens the PTE chunk-size field to
@@ -199,7 +199,7 @@ For a target that must build without the CUDA toolkit, the standalone
 `cu_managed_host` package provides `cu_managed_host::host_only`:
 
 ```cmake
-find_package(cu_managed_host 0.7.5 EXACT CONFIG REQUIRED)
+find_package(cu_managed_host 0.7.6 EXACT CONFIG REQUIRED)
 target_link_libraries(my_host_app PRIVATE cu_managed_host::host_only)
 ```
 
@@ -211,14 +211,26 @@ smart-pointer construction) fails because no managed heap exists; host fallback
 continues to work. `host::available()` and `host::heapInitialized()` are always
 false.
 
-The package is also available as a standalone project:
+The package is also available as a standalone project, and the repository root
+provides a unified host-only entry point:
 
 ```sh
+# Root entry point (no CUDA language/toolkit):
+cmake -S . -B build/host-only -DCU_MANAGED_HOST_ONLY=ON
+cmake --build build/host-only
+ctest --test-dir build/host-only --output-on-failure
+
+# Or the standalone host subproject:
 cmake -S host -B build/host -DCMAKE_BUILD_TYPE=Release
 cmake --build build/host
 ctest --test-dir build/host --output-on-failure
 cmake --install build/host --prefix /path/to/prefix
 ```
+
+Both forms produce the `cu_managed_host::host_only` target and install the
+`cu_managed_host` package. The root entry point is intended for downstream
+`FetchContent` fallback without `SOURCE_SUBDIR host`. The host package also
+provides a build-tree export for direct development-tree consumption.
 
 `cu_managed_host` has no CUDAToolkit dependency. It installs a curated
 host-only header set under `include/cu_managed_host/cu_managed/` (CUDA headers
@@ -230,7 +242,7 @@ and application headers are intentionally absent), the
 ```sh
 cmake --install build/nvcc --prefix /path/to/prefix
 # then:
-find_package(cu_managed 0.7.5 EXACT CONFIG REQUIRED)
+find_package(cu_managed 0.7.6 EXACT CONFIG REQUIRED)
 ```
 
 The install tree contains `include/cu_managed/` (library headers),
@@ -245,10 +257,10 @@ Consumers should request the exact release they were built against.
 For side-by-side installations, configure with
 `-DCU_MANAGED_VERSIONED_INSTALL=ON`. Headers and package directories are
 then installed under version-specific paths such as
-`include/cu_managed-0.7.5/`,
-`include/cu_managed_application-0.7.5/`,
-`include/cu_managed_host-0.7.5/`, and `lib/cmake/cu_managed-0.7.5/` (and
-`lib/cmake/cu_managed_host-0.7.5/`). Set `CMAKE_PREFIX_PATH` to the chosen
+`include/cu_managed-0.7.6/`,
+`include/cu_managed_application-0.7.6/`,
+`include/cu_managed_host-0.7.6/`, and `lib/cmake/cu_managed-0.7.6/` (and
+`lib/cmake/cu_managed_host-0.7.6/`). Set `CMAKE_PREFIX_PATH` to the chosen
 prefix. Two versions must not be linked into the same target/device link:
 their CMake target names are intentionally the same. Use separate build trees
 or one selected version per build.

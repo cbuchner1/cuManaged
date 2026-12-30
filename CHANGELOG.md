@@ -1,6 +1,16 @@
 Change Log / Release Log for cuManaged
 ============================================
 
+**Version 0.7.6 — 2026-12-30**
+
+- Add a unified root `CU_MANAGED_HOST_ONLY` mode so downstream projects can
+  fetch the cuManaged root and consume `cu_managed_host::host_only` without
+  using `SOURCE_SUBDIR host`.
+- Add the build-tree `cu_managed_host` export and document the matching
+  compiler matrix. Host-only builds accept GCC or Clang; CUDA source builds
+  require Clang 20+ as `CMAKE_CXX_COMPILER`, while installed packages remain
+  usable from supported downstream host toolchains.
+
 **Version 0.7.5 — 2026-12-30**
 
 - Re-publish the project as cuManaged while retaining the `cu_managed`

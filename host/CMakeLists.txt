@@ -4,7 +4,7 @@
 
 cmake_minimum_required(VERSION 3.20)
 
-project(cu_managed_host VERSION 0.7.5 LANGUAGES CXX)
+project(cu_managed_host VERSION 0.7.6 LANGUAGES CXX)
 
 include(GNUInstallDirs)
 include(CMakePackageConfigHelpers)
@@ -92,11 +92,16 @@ install(EXPORT cu_managedHostTargets
     NAMESPACE cu_managed_host::
     DESTINATION ${CMH_HOST_PACKAGE_INSTALL_DIR})
 
+# Build-tree package for consumers that fetch cuManaged directly.
+export(EXPORT cu_managedHostTargets
+    FILE ${CMAKE_CURRENT_BINARY_DIR}/cu_managed_hostTargets.cmake
+    NAMESPACE cu_managed_host::)
+
 include(CTest)
 option(CU_MANAGED_HOST_ONLY_BUILD_TESTS
     "Build the standalone host-only smoke test" ON)
 if(CU_MANAGED_HOST_ONLY_BUILD_TESTS AND
-   CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
+   (CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR OR CU_MANAGED_HOST_ONLY))
     add_executable(cu_managed_host_smoke tests/host_smoke.cpp)
     target_link_libraries(cu_managed_host_smoke PRIVATE cu_managed_host_only)
     add_test(NAME cu_managed_host_smoke COMMAND cu_managed_host_smoke)
