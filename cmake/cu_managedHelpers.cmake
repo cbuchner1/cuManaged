@@ -26,6 +26,50 @@ function(cu_managed_check_target function_name target)
     endif()
 endfunction()
 
+function(cu_managed_check_rdc_toolchain function_name)
+    if(NOT CMAKE_CUDA_COMPILER_ID STREQUAL "Clang")
+        return()
+    endif()
+
+    set(_cmh_toolkit_version "${CUDAToolkit_VERSION}")
+    if(NOT _cmh_toolkit_version AND
+       DEFINED CMAKE_CUDA_COMPILER_TOOLKIT_VERSION)
+        set(_cmh_toolkit_version "${CMAKE_CUDA_COMPILER_TOOLKIT_VERSION}")
+    endif()
+    if(_cmh_toolkit_version)
+        if(_cmh_toolkit_version VERSION_GREATER_EQUAL 13.0)
+            if(CMAKE_CUDA_COMPILER_VERSION VERSION_LESS 22)
+                message(FATAL_ERROR
+                    "${function_name}: Clang 22 or newer is required with CUDA "
+                    "Toolkit ${_cmh_toolkit_version}. Found Clang "
+                    "${CMAKE_CUDA_COMPILER_VERSION}.")
+            endif()
+            if(CMAKE_VERSION VERSION_LESS 4.5)
+                message(FATAL_ERROR
+                    "${function_name}: CMake 4.5 or newer is required when "
+                    "Clang is used with CUDA Toolkit ${_cmh_toolkit_version} "
+                    "(CMake 4.5.2 tested). Older CMake versions emit a legacy "
+                    "Clang device-link step using 'fatbinary -im', which CUDA "
+                    "13 no longer supports. Use CMake 4.5.2 or newer, or use "
+                    "nvcc.")
+            endif()
+        endif()
+    endif()
+
+    find_program(CMH_LLVM_OFFLOAD_BINARY NAMES llvm-offload-binary)
+    if(NOT CMH_LLVM_OFFLOAD_BINARY)
+        message(FATAL_ERROR
+            "${function_name}: Clang RDC requires llvm-offload-binary on PATH "
+            "(part of the llvm package).")
+    endif()
+    find_program(CMH_CLANG_LINKER_WRAPPER NAMES clang-linker-wrapper)
+    if(NOT CMH_CLANG_LINKER_WRAPPER)
+        message(FATAL_ERROR
+            "${function_name}: Clang RDC requires clang-linker-wrapper on PATH "
+            "(part of the clang-tools package).")
+    endif()
+endfunction()
+
 function(cu_managed_configure target)
     cu_managed_check_target(cu_managed_configure ${target})
 
@@ -158,12 +202,7 @@ function(cu_managed_enable_global_heap target)
     )
 
     if(CMAKE_CUDA_COMPILER_ID STREQUAL "Clang")
-        find_program(CMH_LLVM_OFFLOAD_BINARY NAMES llvm-offload-binary)
-        if(NOT CMH_LLVM_OFFLOAD_BINARY)
-            message(FATAL_ERROR
-                "cu_managed_enable_global_heap: Clang RDC requires "
-                "llvm-offload-binary on PATH (it is part of the llvm-22 package).")
-        endif()
+        cu_managed_check_rdc_toolchain(cu_managed_enable_global_heap)
         target_compile_options(${target} PRIVATE
             $<$<COMPILE_LANGUAGE:CUDA>:-Wno-inline-new-delete>)
     elseif(CMAKE_CUDA_COMPILER_ID STREQUAL "NVIDIA")
@@ -223,6 +262,10 @@ function(cu_managed_enable_host_api target)
         cu_managed::runtime
         CUDA::cudart)
 
+    if(CMAKE_CUDA_COMPILER_ID STREQUAL "Clang")
+        cu_managed_check_rdc_toolchain(cu_managed_enable_host_api)
+    endif()
+
     if(_cmh_target_has_cuda)
         # Compile the host API in the target's own CUDA compilation, so it
         # inherits the target's generated heap_config.
@@ -265,12 +308,7 @@ function(cu_managed_enable_managed_objects target)
     )
 
     if(CMAKE_CUDA_COMPILER_ID STREQUAL "Clang")
-        find_program(CMH_LLVM_OFFLOAD_BINARY NAMES llvm-offload-binary)
-        if(NOT CMH_LLVM_OFFLOAD_BINARY)
-            message(FATAL_ERROR
-                "cu_managed_enable_managed_objects: Clang RDC requires "
-                "llvm-offload-binary on PATH (it is part of the llvm-22 package).")
-        endif()
+        cu_managed_check_rdc_toolchain(cu_managed_enable_managed_objects)
         target_compile_options(${target} PRIVATE
             $<$<COMPILE_LANGUAGE:CUDA>:-Wno-inline-new-delete>)
     elseif(CMAKE_CUDA_COMPILER_ID STREQUAL "NVIDIA")

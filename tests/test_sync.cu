@@ -47,6 +47,19 @@ namespace
     }
   }
 
+  __global__ void increment_one_per_warp(LockedCounter* counter, int iterations)
+  {
+    // sm_60/sm_61 are pre-Volta and cannot make independent progress between
+    // lanes of one warp. One contender per warp is the portable pattern.
+    if((threadIdx.x % warpSize) != 0)
+      return;
+    for(int i = 0; i < iterations; ++i)
+    {
+      cu_managed::system_lock_guard guard(counter->mutex);
+      ++counter->value;
+    }
+  }
+
   class SystemMutexTest : public ::testing::Test
   {
   protected:
@@ -171,8 +184,18 @@ TEST_F(SystemMutexTest, DeviceLocalMutex)
   cudaFree(out);
 }
 
-TEST_F(SystemMutexTest, HostAndDeviceThreads)
+TEST_F(SystemMutexTest, HostAndDeviceThreadsSameWarp)
 {
+  int device = 0;
+  int major = 0;
+  ASSERT_EQ(cudaGetDevice(&device), cudaSuccess);
+  ASSERT_EQ(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor,
+                                   device),
+            cudaSuccess);
+  if(major < 7)
+    GTEST_SKIP() << "same-warp device system_mutex contention requires "
+                    "independent thread scheduling (sm_70+)";
+
   LockedCounter* counter = static_cast<LockedCounter*>(
       cu_managed::host::allocate(sizeof(LockedCounter)));
   ASSERT_NE(counter, nullptr);
@@ -198,6 +221,39 @@ TEST_F(SystemMutexTest, HostAndDeviceThreads)
     helper.join();
 
   EXPECT_EQ(counter->value, (host_threads + 2 * 32) * iterations);
+
+  counter->~LockedCounter();
+  cu_managed::host::deallocate(counter);
+}
+
+TEST_F(SystemMutexTest, HostAndDeviceThreadsOneLanePerWarp)
+{
+  LockedCounter* counter = static_cast<LockedCounter*>(
+      cu_managed::host::allocate(sizeof(LockedCounter)));
+  ASSERT_NE(counter, nullptr);
+  ::new (static_cast<void*>(counter)) LockedCounter();
+
+  constexpr int host_threads = 2;
+  constexpr int device_blocks = 2;
+  constexpr int iterations = 500;
+  std::vector<std::thread> helpers;
+  for(int t = 0; t < host_threads; ++t)
+  {
+    helpers.emplace_back([&]() {
+      for(int i = 0; i < iterations; ++i)
+      {
+        cu_managed::system_lock_guard guard(counter->mutex);
+        ++counter->value;
+      }
+    });
+  }
+
+  increment_one_per_warp<<<device_blocks, 32>>>(counter, iterations);
+  ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+  for(auto& helper : helpers)
+    helper.join();
+
+  EXPECT_EQ(counter->value, (host_threads + device_blocks) * iterations);
 
   counter->~LockedCounter();
   cu_managed::host::deallocate(counter);

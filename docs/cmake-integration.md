@@ -12,7 +12,7 @@ Use it from a parent project:
 
 ```cmake
 add_subdirectory(external/cuManaged)
-# or: find_package(cu_managed 0.7.6 EXACT CONFIG REQUIRED)
+# or: find_package(cu_managed 0.7.7 EXACT CONFIG REQUIRED)
 ```
 
 When added as a subdirectory, cuManaged does not build its tests or
@@ -189,9 +189,46 @@ Set `REPLACE_DEVICE_NEW_DELETE OFF` in `cu_managed_configure()` to include the
 heap API without installing the replacements. Prefer
 `<cu_managed/global_heap.cuh>` when the global replacements are not needed.
 
-Set `CMAKE_CUDA_ARCHITECTURES` to a supported architecture (for example `70`);
-the heap uses system-scope atomics, so very old architectures are not suitable.
-Both the C++ and CUDA standards should be at least C++20.
+When `CMAKE_CUDA_ARCHITECTURES` and `CUDAARCHS` are unset, a top-level build
+detects the installed NVIDIA GPUs with `nvidia-smi` and selects every
+architecture supported by both cuManaged (`sm_60+`) and the CUDA Toolkit
+(`nvcc --list-gpu-arch`). Unsupported GPUs are reported and ignored; if
+detection fails, the build is cross-compiling, or no compatible GPU is found,
+the portable fallback is 70 for CUDA 12.x and 75 for CUDA 13.x. Explicit
+`CMAKE_CUDA_ARCHITECTURES` values (including CMake's `native` value with CMake
+3.24+) and `CUDAARCHS` always win. Detection is top-level only; subproject
+builds use the parent's architecture setting when present, otherwise the
+portable fallback. Detected architectures are normal CMake entries, so both
+real and virtual code is generated. The selected list is cached in the build
+tree; use a fresh build tree or an explicit list after changing GPUs. Set
+`CMAKE_CUDA_ARCHITECTURES` explicitly for reproducible, CI, or cross-compiled
+builds, since auto-detection depends on the build host.
+
+CUDA 13.0 removed offline compilation for architectures before sm_75, so
+Pascal/Volta targets require CUDA 12.x. The heap uses system-scope atomics, so
+compute capability 6.0 or newer is required. sm_70+ uses `__nanosleep` for
+contention backoff; sm_60/sm_61 (Pascal) uses a bounded `clock64()` spin
+instead. On sm_60/sm_61, device-side `system_mutex` contention is limited to one
+lane per warp; see [synchronization](synchronization.md). Both the C++ and CUDA
+standards should be at least C++20.
+
+## Toolchain requirements
+
+- nvcc: tested with CUDA 12.9 (Pascal/Volta and newer) and CUDA 13.5 (sm_75
+  and newer). nvcc supports C++20; newer language modes are not tested.
+- Clang as CUDA compiler: tested with CUDA 12.9. With CUDA 13.x it requires
+  Clang 22+ and CMake 4.5+ (4.5.0 and 4.5.2 tested); CMake 4.2.x emits a legacy
+  Clang device link using `fatbinary -im`, which CUDA 13 no longer accepts.
+  Clang 21 cannot parse the CUDA 13 headers.
+- Clang RDC (global heap, managed objects, host API) requires
+  `llvm-offload-binary` (LLVM package) and `clang-linker-wrapper` (clang-tools
+  package) on PATH.
+- The public targets link `CUDA::cudart`, so the CUDA toolkit include
+  directories (including CUDA 13's `include/cccl`) propagate to source builds
+  and installed-package consumers.
+
+The tested matrix is in
+[Testing](testing.md#toolchain-matrix).
 
 ## Host-only package
 
@@ -199,7 +236,7 @@ For a target that must build without the CUDA toolkit, the standalone
 `cu_managed_host` package provides `cu_managed_host::host_only`:
 
 ```cmake
-find_package(cu_managed_host 0.7.6 EXACT CONFIG REQUIRED)
+find_package(cu_managed_host 0.7.7 EXACT CONFIG REQUIRED)
 target_link_libraries(my_host_app PRIVATE cu_managed_host::host_only)
 ```
 
@@ -242,7 +279,7 @@ and application headers are intentionally absent), the
 ```sh
 cmake --install build/nvcc --prefix /path/to/prefix
 # then:
-find_package(cu_managed 0.7.6 EXACT CONFIG REQUIRED)
+find_package(cu_managed 0.7.7 EXACT CONFIG REQUIRED)
 ```
 
 The install tree contains `include/cu_managed/` (library headers),
@@ -257,10 +294,10 @@ Consumers should request the exact release they were built against.
 For side-by-side installations, configure with
 `-DCU_MANAGED_VERSIONED_INSTALL=ON`. Headers and package directories are
 then installed under version-specific paths such as
-`include/cu_managed-0.7.6/`,
-`include/cu_managed_application-0.7.6/`,
-`include/cu_managed_host-0.7.6/`, and `lib/cmake/cu_managed-0.7.6/` (and
-`lib/cmake/cu_managed_host-0.7.6/`). Set `CMAKE_PREFIX_PATH` to the chosen
+`include/cu_managed-0.7.7/`,
+`include/cu_managed_application-0.7.7/`,
+`include/cu_managed_host-0.7.7/`, and `lib/cmake/cu_managed-0.7.7/` (and
+`lib/cmake/cu_managed_host-0.7.7/`). Set `CMAKE_PREFIX_PATH` to the chosen
 prefix. Two versions must not be linked into the same target/device link:
 their CMake target names are intentionally the same. Use separate build trees
 or one selected version per build.

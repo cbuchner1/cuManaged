@@ -51,11 +51,11 @@ protected:
                 ::g_device_exists = false;
             } else {
                 std::cout << "Using device: " << deviceProp.name << std::endl;
-                if (deviceProp.major < 2) {
+                if (deviceProp.major < 6) {
                     std::cerr << "This GPU with Compute Capability " << deviceProp.major
                             << '.' << deviceProp.minor
                             << " does not meet minimum requirements." << std::endl;
-                    std::cerr << "A GPU with Compute Capability >= 2.0 is required." << std::endl;
+                    std::cerr << "A GPU with Compute Capability >= 6.0 is required." << std::endl;
                     ::g_device_supported = false;
                 }
                 if( !deviceProp.concurrentManagedAccess )
@@ -147,6 +147,24 @@ void run_on_cpu_threads(int threads, Fn&& fn)
         helper.join();
 }
 
+// Heap capacity for host tests whose peak live working set scales with the
+// number of CPU workers. peak_bytes_per_worker is the worst-case live payload
+// or page-based allocation capacity for one worker. Add 25% headroom for
+// page-level fragmentation and one region for metadata/rounding.
+size_t cpu_scaled_heap_size(size_t peak_bytes_per_worker, int cpu_threads)
+{
+    const size_t threads = static_cast<size_t>(std::max(1, cpu_threads));
+    const size_t peak_bytes = threads * peak_bytes_per_worker;
+    const size_t headroom_bytes = peak_bytes / 4;
+    const size_t bytes_per_region =
+        static_cast<size_t>(heap_t::_regionsize) *
+        (sizeof(heap_t::PTE) + static_cast<size_t>(heap_t::_pagesize)) +
+        sizeof(uint32_t);
+    const size_t regions =
+        (peak_bytes + headroom_bytes + bytes_per_region - 1) / bytes_per_region + 1u;
+    return std::max(HEAP_SIZE, regions * bytes_per_region);
+}
+
 __global__ void TestAllocFillKernel(char** ptrs, const uint32_t* sizes, uint32_t n, uint32_t tag)
 {
     uint32_t stride = gridDim.x * blockDim.x;
@@ -222,27 +240,27 @@ void hostFree(const std::vector<char*>& ptrs)
         theHeap_ph->dealloc(p);
 }
 
-void expectPoolRestored(size_t initial)
+void expectPoolRestored(heap_t* heap, size_t initial)
 {
     if (heap_t::_resetfreedpages)
     {
-        const size_t available = theHeap_ph->getAvailableBytes();
+        const size_t available = heap->getAvailableBytes();
         if (available != initial)
         {
             size_t formatted = 0, countsum = 0, zero_count = 0;
-            for (uint32_t p = 0; p < theHeap_ph->_numpages; ++p)
+            for (uint32_t p = 0; p < heap->_numpages; ++p)
             {
-                countsum += theHeap_ph->_ptes[p].count;
-                if (theHeap_ph->_ptes[p].count == 0)
+                countsum += heap->_ptes[p].count;
+                if (heap->_ptes[p].count == 0)
                     ++zero_count;
-                if (theHeap_ph->_ptes[p].chunksize != 0)
+                if (heap->_ptes[p].chunksize != 0)
                 {
                     ++formatted;
                     if (formatted <= 8)
                         std::cerr << "leftover page " << p
-                                  << " chunksize=" << theHeap_ph->_ptes[p].chunksize
-                                  << " count=" << theHeap_ph->_ptes[p].count
-                                  << " bitmask=" << theHeap_ph->_ptes[p].bitmask << std::endl;
+                                  << " chunksize=" << heap->_ptes[p].chunksize
+                                  << " count=" << heap->_ptes[p].count
+                                  << " bitmask=" << heap->_ptes[p].bitmask << std::endl;
                 }
             }
             std::cerr << "pool mismatch available=" << available
@@ -254,7 +272,12 @@ void expectPoolRestored(size_t initial)
         EXPECT_EQ(initial, available);
     }
     else
-        EXPECT_LE(theHeap_ph->getAvailableBytes(), initial);
+        EXPECT_LE(heap->getAvailableBytes(), initial);
+}
+
+void expectPoolRestored(size_t initial)
+{
+    expectPoolRestored(theHeap_ph, initial);
 }
 
 bool verifyPatterns(const std::vector<char*>& ptrs, const std::vector<uint32_t>& sizes, uint32_t tag)
@@ -923,7 +946,6 @@ __global__ void TestChurnKernel(char** ptrs, uint32_t* sizes, uint32_t* tags,
 
 TEST_F(ManagedHeapTest, HostMultiThreadStress)
 {
-    const size_t initial = theHeap_ph->getAvailableBytes();
     const std::vector<uint32_t> sizes = {
         heap_t::minChunkSize1, 2 * heap_t::minChunkSize1,
         64, 128, 256, 512, 1024
@@ -932,6 +954,24 @@ TEST_F(ManagedHeapTest, HostMultiThreadStress)
     // CMH_TEST_CPU_THREADS; the test thread participates as one worker.
     constexpr int kLive = 8;
     constexpr int kIterations = 2000;
+    const int cpu_threads = test_cpu_threads();
+    const size_t peak_bytes_per_worker =
+        static_cast<size_t>(kLive) * static_cast<size_t>(sizes.back());
+    const size_t heap_size = cpu_scaled_heap_size(peak_bytes_per_worker, cpu_threads);
+
+    std::unique_ptr<heap_t> owned_heap;
+    heap_t* heap = theHeap_ph;
+    if (heap_size > HEAP_SIZE)
+    {
+        size_t free_bytes = 0;
+        size_t total_bytes = 0;
+        ASSERT_EQ(cudaMemGetInfo(&free_bytes, &total_bytes), cudaSuccess);
+        if (heap_size + 64ull * 1024ull * 1024ull > free_bytes)
+            GTEST_SKIP() << "Not enough free device memory for HostMultiThreadStress";
+        owned_heap.reset(heap_t::create(heap_size));
+        heap = owned_heap.get();
+    }
+    const size_t initial = heap->getAvailableBytes();
     std::atomic<int> error{0};
     std::atomic<uint32_t> next_tag{1};
 
@@ -954,13 +994,13 @@ TEST_F(ManagedHeapTest, HostMultiThreadStress)
                         break;
                     }
                 }
-                theHeap_ph->dealloc(slot.p);
+                heap->dealloc(slot.p);
                 slot = Live{};
             }
             else
             {
                 const uint32_t sz = sizes[size_dist(rng)];
-                char* p = static_cast<char*>(theHeap_ph->alloc(sz));
+                char* p = static_cast<char*>(heap->alloc(sz));
                 if (!p)
                 {
                     error.store(1);
@@ -980,15 +1020,15 @@ TEST_F(ManagedHeapTest, HostMultiThreadStress)
                 for (uint32_t i = 0; i < slot.size; ++i)
                     if (static_cast<uint8_t>(slot.p[i]) != testPattern(slot.tag, i, 41))
                         error.store(1);
-                theHeap_ph->dealloc(slot.p);
+                heap->dealloc(slot.p);
             }
         }
     };
 
-    run_on_cpu_threads(test_cpu_threads(), [&](int tid) { worker(100 + tid); });
+    run_on_cpu_threads(cpu_threads, [&](int tid) { worker(100 + tid); });
 
     EXPECT_EQ(error.load(), 0);
-    expectPoolRestored(initial);
+    expectPoolRestored(heap, initial);
 }
 
 TEST_F(ManagedHeapTest, RandomChurnOnDevice)
@@ -1104,10 +1144,30 @@ TEST_F(ManagedHeapTest, PageBasedHighContentionAllocFree)
 
 TEST_F(ManagedHeapTest, ConcurrentLargeAllocations)
 {
-    const size_t initial = theHeap_ph->getAvailableBytes();
     const uint32_t ps = heap_t::_pagesize;
     const std::vector<uint32_t> sizes = {ps + 17, 2 * ps, 3 * ps + 3};
     constexpr int kIterations = 50;
+    const int cpu_threads = test_cpu_threads();
+    const size_t pages_per_worker =
+        (static_cast<size_t>(sizes.back()) + ps - 1) / ps;
+    const size_t peak_bytes_per_worker =
+        pages_per_worker * static_cast<size_t>(ps);
+    const size_t heap_size =
+        cpu_scaled_heap_size(peak_bytes_per_worker, cpu_threads);
+
+    std::unique_ptr<heap_t> owned_heap;
+    heap_t* heap = theHeap_ph;
+    if (heap_size > HEAP_SIZE)
+    {
+        size_t free_bytes = 0;
+        size_t total_bytes = 0;
+        ASSERT_EQ(cudaMemGetInfo(&free_bytes, &total_bytes), cudaSuccess);
+        if (heap_size + 64ull * 1024ull * 1024ull > free_bytes)
+            GTEST_SKIP() << "Not enough free device memory for ConcurrentLargeAllocations";
+        owned_heap.reset(heap_t::create(heap_size));
+        heap = owned_heap.get();
+    }
+    const size_t initial = heap->getAvailableBytes();
     std::atomic<int> error{0};
 
     auto worker = [&](uint32_t seed) {
@@ -1116,7 +1176,7 @@ TEST_F(ManagedHeapTest, ConcurrentLargeAllocations)
             const uint32_t tag = seed * 1000u + it;
             for (uint32_t sz : sizes)
             {
-                char* p = static_cast<char*>(theHeap_ph->alloc(sz));
+                char* p = static_cast<char*>(heap->alloc(sz));
                 if (!p)
                 {
                     error.store(1);
@@ -1132,15 +1192,15 @@ TEST_F(ManagedHeapTest, ConcurrentLargeAllocations)
                         break;
                     }
                 }
-                theHeap_ph->dealloc(p);
+                heap->dealloc(p);
             }
         }
     };
 
-    run_on_cpu_threads(test_cpu_threads(), [&](int tid) { worker(7 + tid); });
+    run_on_cpu_threads(cpu_threads, [&](int tid) { worker(7 + tid); });
 
     EXPECT_EQ(error.load(), 0);
-    expectPoolRestored(initial);
+    expectPoolRestored(heap, initial);
 }
 
 TEST_F(ManagedHeapTest, ArenaLazyGrowth)

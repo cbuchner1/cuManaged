@@ -20,6 +20,12 @@ struct Counter
 
 __global__ void increment(Counter* counter, int iterations)
 {
+  // On pre-Volta devices (sm_60/sm_61), multiple lanes of one warp must not
+  // contend on the same mutex. Only lane 0 of each warp increments here, so
+  // this example is portable to Pascal while still exercising host/device and
+  // inter-warp contention.
+  if((threadIdx.x % warpSize) != 0)
+    return;
   for(int i = 0; i < iterations; ++i)
   {
     cu_managed::system_lock_guard guard(counter->mutex);

@@ -5,7 +5,7 @@ is a separate executable, so the compile-time page size and minimum chunk size
 remain part of the tested binary rather than being hidden behind a runtime
 parameter. `tests/test_managedheap.cu` reads the per-target generated `cu_managed::heap_config`; CMake calls `cu_managed_configure()` for every configuration.
 
-There are 17 configurations and 25 tests per configuration (425 CTest cases), plus nine managed-object tests, three alignment tests, five device array new/delete tests, eight global-heap tests, four local-heap tests, five host-only API tests, one CUDA error-helper test, four host-fallback object tests, one `cu_managed_main` example test, three large-allocation tests, one link-time configuration identity test, and one install-tree consumer test covering default, non-default, and large configurations, three STL allocator tests, one STL-allocator example test, thirteen managed smart-pointer tests, six managed smart-pointer example tests, six system-mutex tests, two memory-helper tests, five array-pointer tests, one raw-array alignment test, four system-atomic tests, one negative compile test, and two memory/synchronization example tests (513 total):
+There are 17 configurations and 25 tests per configuration (425 CTest cases), plus nine managed-object tests, three alignment tests, five device array new/delete tests, eight global-heap tests, four local-heap tests, five host-only API tests, one CUDA error-helper test, four host-fallback object tests, one `cu_managed_main` example test, three large-allocation tests, one link-time configuration identity test, and one install-tree consumer test covering default, non-default, and large configurations, three STL allocator tests, one STL-allocator example test, thirteen managed smart-pointer tests, six managed smart-pointer example tests, seven system-mutex tests, two memory-helper tests, five array-pointer tests, one raw-array alignment test, four system-atomic tests, one negative compile test, and two memory/synchronization example tests (514 total):
 
 * page sizes 4, 8, 16, 32, 64, and 128 KiB (with legal minimum chunks)
 * coalescing enabled and disabled
@@ -42,6 +42,32 @@ page reset could expose `chunksize == 0` while its lock was held. The page was
 then left empty but still formatted. The fix is in
 `include/cu_managed/detail/allocator.cuh` (`resetPageIfEmpty` and the failed-probe/free paths), and
 `RandomChurnOnDevice` is the regression test.
+
+A second lost-reset race is exercised by `ConcurrentHostDeviceAllocFree`: a
+fresh-page allocation probe can read `chunksize == 0`, then lose the race while
+other threads format and empty the page. It acquires the page lock and sees a
+nonzero chunk size; releasing without resetting leaves the page empty but still
+formatted, because the last freeing thread's reset then fails against that
+lock. `allocChunked()` now resets an empty formatted chunked page under the
+lock (with a CAS on `chunksize` so a live page-based allocation is not touched)
+before releasing it.
+
+The host-only stress tests that keep CPU-thread-proportional working sets
+(`ConcurrentLargeAllocations` and `HostMultiThreadStress`) use a dedicated heap
+sized from the active CPU-thread count when the shared 8 MiB fixture heap is
+too small. The sizing accounts for the largest per-worker allocation,
+PTE/region overhead, region rounding, and fragmentation headroom. This avoids
+capacity failures at high core counts; on the 24-thread P4000, the 128 KiB
+configuration previously failed `ConcurrentLargeAllocations` deterministically.
+
+### System mutex tests
+
+`tests/test_sync.cu` covers host-thread, device, and host/device mutex
+contention, including `try_lock()` and `dual_system_lock`. On sm_60/sm_61 the
+same-warp device contention case is skipped because that pattern requires
+independent thread scheduling; the one-lane-per-warp host/device case runs on
+all supported compute capabilities. See
+[synchronization](synchronization.md#pre-volta-pascal-limitation).
 
 ## Running the unit tests
 
@@ -154,10 +180,10 @@ GoogleMock is disabled because the tests use only GoogleTest.
 
 ## Compiler configurations
 
-The repository has two CMake presets, each with its own build directory:
+The repository has three CMake presets, each with its own build directory:
 
 ```sh
-# Clang 20+ as both the C++ and CUDA compiler, C++20
+# Clang 20+ (22+ with CUDA 13) as both the C++ and CUDA compiler, C++20
 cmake --preset clang
 cmake --build --preset clang
 ctest --preset clang --output-on-failure
@@ -178,6 +204,35 @@ The build directories are `build/clang`, `build/nvcc`, and
 compiler; adjust `CMAKE_CUDA_HOST_COMPILER` in `CMakePresets.json` if a
 different host compiler is required. All configurations use C++20 because the
 tested CUDA 12.9 nvcc supports up to `-std=c++20`.
+
+The presets do not pin `CMAKE_CUDA_ARCHITECTURES`. A top-level configure detects
+the installed NVIDIA GPUs and selects all compatible architectures; if no
+compatible GPU is detected or detection is unavailable, it falls back to 70 for
+CUDA 12.x and 75 for CUDA 13.x. Pass `-DCMAKE_CUDA_ARCHITECTURES=...` or set
+`CUDAARCHS` to override (for example `61` for Pascal with CUDA 12.x). The
+selected list is a compile target, not runtime dispatch: a build that targets
+only sm_70 cannot run on an sm_61 GPU.
+
+## Toolchain matrix
+
+Tested combinations for CUDA source builds:
+
+| CUDA Toolkit | CUDA compiler | Host compiler | Targets | CMake | Result |
+| --- | --- | --- | --- | --- | --- |
+| 12.9 | nvcc 12.9 | GCC 14.3.1 | sm_60/sm_61/sm_70+ | 4.5.2 | build and runtime smoke tests on sm_61 |
+| 12.9 | Clang 23.1.7 | Clang 23.1.7 | sm_60/sm_61/sm_70+ | 4.5.2 | build and runtime smoke tests on sm_61 |
+| 13.5 | nvcc 13.5 | GCC 15.2 | sm_75+ | 4.2.3, 4.2.9, 4.5.2 | build-only |
+| 13.5 | nvcc 13.5 | Clang 22.1.2 C++ host, GCC nvcc host | sm_75+ | 4.5.2 | build-only |
+| 13.5 | Clang 22.1.2 | Clang 22.1.2 | sm_75+ | 4.5.0, 4.5.2 | build-only |
+| 13.5 | Clang 22.x | any | — | 4.2.3, 4.2.9 | rejected: legacy `fatbinary -im` device link |
+| 13.5 | Clang 21.1.8 | any | — | any | rejected: cannot parse CUDA 13 headers |
+
+CUDA 13.5 builds were compile-only because no sm_75+ GPU was available for
+runtime tests. CUDA 13.0 removed offline compilation for architectures before
+sm_75; Pascal and Volta targets require a CUDA 12.x toolkit. Clang as the CUDA
+compiler requires CMake 4.5 or newer (4.5.0 and 4.5.2 tested) and Clang 22+ with
+CUDA 13.x. Clang RDC also requires `llvm-offload-binary` and
+`clang-linker-wrapper` on PATH.
 
 A plain configure without a preset defaults to clang:
 

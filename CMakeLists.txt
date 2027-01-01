@@ -17,7 +17,7 @@ option(CU_MANAGED_HOST_ONLY
 if(CU_MANAGED_HOST_ONLY)
   set(CMAKE_CXX_STANDARD 20)
   set(CMAKE_CXX_STANDARD_REQUIRED ON)
-  project(cuManaged VERSION 0.7.6 LANGUAGES CXX)
+  project(cuManaged VERSION 0.7.7 LANGUAGES CXX)
   include(CTest)
   add_subdirectory(host)
   return()
@@ -34,9 +34,34 @@ if(NOT CMAKE_CUDA_COMPILER)
   set(CMAKE_CUDA_COMPILER clang++)
 endif()
 
-# CUDA specific settings
-if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
-  set(CMAKE_CUDA_ARCHITECTURES 70 CACHE STRING "CUDA architectures for cuManaged")
+# CMake initializes CMAKE_CUDA_ARCHITECTURES to the compiler default after
+# project() when the caller did not set it. Record whether it was supplied
+# directly (or through CMake's CUDAARCHS environment variable, which CMake
+# applies after project()) so the cuManaged default can be applied below.
+if(DEFINED CMAKE_CUDA_ARCHITECTURES AND
+   NOT CMAKE_CUDA_ARCHITECTURES STREQUAL "")
+  set(_cu_managed_cuda_arch_explicit TRUE)
+elseif(DEFINED ENV{CUDAARCHS} AND NOT "$ENV{CUDAARCHS}" STREQUAL "")
+  set(_cu_managed_cuda_arch_explicit TRUE)
+else()
+  set(_cu_managed_cuda_arch_explicit FALSE)
+endif()
+
+# Clang's CMake CUDA integration locates clang-linker-wrapper during compiler
+# identification. Check for it early so a missing tool reports an actionable
+# error rather than an internal CMake failure. nvcc does not need the wrapper.
+if(CMAKE_CUDA_COMPILER)
+  get_filename_component(_cu_managed_cuda_compiler_name
+      "${CMAKE_CUDA_COMPILER}" NAME)
+  if(_cu_managed_cuda_compiler_name MATCHES "^clang(\\+\\+)?(-[0-9.]+)?$")
+    find_program(CMH_CLANG_LINKER_WRAPPER NAMES clang-linker-wrapper)
+    if(NOT CMH_CLANG_LINKER_WRAPPER)
+      message(FATAL_ERROR
+          "Clang as CMAKE_CUDA_COMPILER requires clang-linker-wrapper on "
+          "PATH (part of the LLVM clang-tools package). Add the LLVM bin "
+          "directory to PATH, or use nvcc as CMAKE_CUDA_COMPILER.")
+    endif()
+  endif()
 endif()
 
 # use RelWithDebInfo build type
@@ -48,9 +73,149 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CUDA_STANDARD 20)
 set(CMAKE_CUDA_STANDARD_REQUIRED ON)
 
-project(cuManaged VERSION 0.7.6 LANGUAGES CUDA CXX)
+project(cuManaged VERSION 0.7.7 LANGUAGES CUDA CXX)
 
 find_package(CUDAToolkit REQUIRED)
+
+# When no architecture was requested, try to select every compatible GPU
+# architecture installed on the build host. Detection is limited to top-level
+# builds and uses CUDA Toolkit supported-architecture information plus
+# nvidia-smi. If detection fails or no installed GPU is compatible, fall back
+# to the portable default: sm_70 for CUDA 12.x, sm_75 for CUDA 13.x. An
+# explicit CMAKE_CUDA_ARCHITECTURES or CUDAARCHS value always wins.
+if(NOT _cu_managed_cuda_arch_explicit)
+  set(_cu_managed_detected_cuda_arches)
+
+  if(CMAKE_CROSSCOMPILING)
+    message(STATUS
+        "cuManaged: cross-compiling; using the portable CUDA architecture default")
+  elseif(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
+    set(_cu_managed_nvcc "${CUDAToolkit_NVCC_EXECUTABLE}")
+    if(NOT _cu_managed_nvcc AND CUDAToolkit_BIN_DIR)
+      find_program(_CU_MANAGED_NVCC NAMES nvcc
+          HINTS "${CUDAToolkit_BIN_DIR}")
+      set(_cu_managed_nvcc "${_CU_MANAGED_NVCC}")
+    endif()
+    if(NOT _cu_managed_nvcc AND CMAKE_CUDA_COMPILER_ID STREQUAL "NVIDIA")
+      set(_cu_managed_nvcc "${CMAKE_CUDA_COMPILER}")
+    endif()
+
+    set(_cu_managed_supported_arches)
+    if(_cu_managed_nvcc AND EXISTS "${_cu_managed_nvcc}")
+      execute_process(
+          COMMAND "${_cu_managed_nvcc}" --list-gpu-arch
+          RESULT_VARIABLE _cu_managed_nvcc_result
+          OUTPUT_VARIABLE _cu_managed_nvcc_output
+          ERROR_QUIET
+          OUTPUT_STRIP_TRAILING_WHITESPACE)
+      if(_cu_managed_nvcc_result EQUAL 0)
+        string(REPLACE "\r" "" _cu_managed_nvcc_output
+            "${_cu_managed_nvcc_output}")
+        string(REPLACE "\n" ";" _cu_managed_nvcc_lines
+            "${_cu_managed_nvcc_output}")
+        foreach(_cu_managed_line IN LISTS _cu_managed_nvcc_lines)
+          string(STRIP "${_cu_managed_line}" _cu_managed_line)
+          if(_cu_managed_line MATCHES "^compute_([0-9]+)$")
+            list(APPEND _cu_managed_supported_arches "${CMAKE_MATCH_1}")
+          endif()
+        endforeach()
+      endif()
+    endif()
+
+    if(_cu_managed_supported_arches)
+      find_program(_CU_MANAGED_NVIDIA_SMI NAMES nvidia-smi)
+      if(_CU_MANAGED_NVIDIA_SMI)
+        execute_process(
+            COMMAND "${_CU_MANAGED_NVIDIA_SMI}"
+                --query-gpu=compute_cap --format=csv,noheader
+            RESULT_VARIABLE _cu_managed_smi_result
+            OUTPUT_VARIABLE _cu_managed_smi_output
+            ERROR_QUIET
+            OUTPUT_STRIP_TRAILING_WHITESPACE
+            TIMEOUT 5)
+        if(_cu_managed_smi_result EQUAL 0)
+          string(REPLACE "\r" "" _cu_managed_smi_output
+              "${_cu_managed_smi_output}")
+          string(REPLACE "\n" ";" _cu_managed_smi_lines
+              "${_cu_managed_smi_output}")
+          set(_cu_managed_installed_arches)
+          foreach(_cu_managed_line IN LISTS _cu_managed_smi_lines)
+            string(STRIP "${_cu_managed_line}" _cu_managed_line)
+            if(_cu_managed_line MATCHES "^([0-9]+)\\.([0-9]+)$")
+              math(EXPR _cu_managed_cc
+                  "${CMAKE_MATCH_1} * 10 + ${CMAKE_MATCH_2}")
+              list(APPEND _cu_managed_installed_arches "${_cu_managed_cc}")
+            endif()
+          endforeach()
+          list(REMOVE_DUPLICATES _cu_managed_installed_arches)
+        endif()
+      endif()
+
+      if(_cu_managed_installed_arches)
+        set(_cu_managed_excluded_arches)
+        foreach(_cu_managed_cc IN LISTS _cu_managed_installed_arches)
+          list(FIND _cu_managed_supported_arches
+              "${_cu_managed_cc}" _cu_managed_supported_index)
+          if(_cu_managed_cc LESS 60 OR
+             _cu_managed_supported_index EQUAL -1)
+            list(APPEND _cu_managed_excluded_arches "${_cu_managed_cc}")
+          else()
+            list(APPEND _cu_managed_detected_cuda_arches "${_cu_managed_cc}")
+          endif()
+        endforeach()
+        if(_cu_managed_excluded_arches)
+          message(WARNING
+              "cuManaged: installed GPU architecture(s) "
+              "${_cu_managed_excluded_arches} cannot be targeted: cuManaged "
+              "requires compute capability 6.0 or newer, and CUDA Toolkit "
+              "${CUDAToolkit_VERSION} must support the architecture. Ignoring "
+              "them.")
+        endif()
+        if(_cu_managed_detected_cuda_arches)
+          list(SORT _cu_managed_detected_cuda_arches COMPARE NATURAL)
+          message(STATUS
+              "cuManaged: detected compatible installed GPU architecture(s): "
+              "${_cu_managed_detected_cuda_arches}")
+        else()
+          message(STATUS
+              "cuManaged: no compatible installed GPU architecture detected; "
+              "using the portable CUDA architecture default")
+        endif()
+      elseif(_CU_MANAGED_NVIDIA_SMI)
+        message(STATUS
+            "cuManaged: nvidia-smi did not report any installed NVIDIA GPUs; "
+            "using the portable CUDA architecture default")
+      else()
+        message(STATUS
+            "cuManaged: nvidia-smi not found; using the portable CUDA "
+            "architecture default")
+      endif()
+    else()
+      message(STATUS
+          "cuManaged: could not determine the CUDA Toolkit supported "
+          "architectures; using the portable CUDA architecture default")
+    endif()
+  endif()
+
+  if(_cu_managed_detected_cuda_arches)
+    set(CMAKE_CUDA_ARCHITECTURES ${_cu_managed_detected_cuda_arches}
+        CACHE STRING "CUDA architectures for cuManaged" FORCE)
+    message(STATUS
+        "cuManaged: selected CMAKE_CUDA_ARCHITECTURES="
+        "${CMAKE_CUDA_ARCHITECTURES} from installed GPUs")
+  else()
+    if(CUDAToolkit_VERSION VERSION_GREATER_EQUAL 13.0)
+      set(_cu_managed_default_cuda_arch 75)
+    else()
+      set(_cu_managed_default_cuda_arch 70)
+    endif()
+    set(CMAKE_CUDA_ARCHITECTURES ${_cu_managed_default_cuda_arch}
+        CACHE STRING "CUDA architectures for cuManaged" FORCE)
+    message(STATUS
+        "cuManaged: default CMAKE_CUDA_ARCHITECTURES="
+        "${CMAKE_CUDA_ARCHITECTURES} (CUDA Toolkit ${CUDAToolkit_VERSION})")
+  endif()
+endif()
 
 # C++ and CUDA host code may be compiled by Clang 20+ or GCC 11+; the CUDA
 # compiler can be clang++ (20+) or nvcc. Configuration-specific settings live
@@ -75,6 +240,23 @@ if(CMAKE_CUDA_COMPILER_ID STREQUAL "Clang")
     message(FATAL_ERROR
       "clang 20 or newer is required for CUDA. Found clang "
       "${CMAKE_CUDA_COMPILER_VERSION} at ${CMAKE_CUDA_COMPILER}.")
+  endif()
+  if(CUDAToolkit_VERSION VERSION_GREATER_EQUAL 13.0)
+    if(CMAKE_CUDA_COMPILER_VERSION VERSION_LESS 22)
+      message(FATAL_ERROR
+        "Clang 22 or newer is required with CUDA Toolkit "
+        "${CUDAToolkit_VERSION}. Found Clang ${CMAKE_CUDA_COMPILER_VERSION} at "
+        "${CMAKE_CUDA_COMPILER}. Clang 21 and older cannot compile the CUDA 13 "
+        "headers; use nvcc or a newer Clang.")
+    endif()
+    if(CMAKE_VERSION VERSION_LESS 4.5)
+      message(FATAL_ERROR
+        "CMake 4.5 or newer is required when Clang is used with CUDA Toolkit "
+        "${CUDAToolkit_VERSION}. Found CMake ${CMAKE_VERSION}. Older CMake "
+        "versions emit a legacy Clang device-link step using 'fatbinary -im', "
+        "which CUDA 13 no longer supports. Use CMake 4.5.2 or newer, or use "
+        "nvcc as CMAKE_CUDA_COMPILER.")
+    endif()
   endif()
   set(CMAKE_CUDA_FLAGS "${CMAKE_CUDA_FLAGS} -Wno-unknown-cuda-version")
 elseif(CMAKE_CUDA_COMPILER_ID STREQUAL "NVIDIA")
@@ -128,6 +310,11 @@ target_compile_options(cu_managed_library INTERFACE
     $<$<AND:$<COMPILE_LANGUAGE:CUDA>,$<CUDA_COMPILER_ID:Clang>>:-Wno-unknown-cuda-version>
     $<$<AND:$<COMPILE_LANGUAGE:CUDA>,$<CUDA_COMPILER_ID:NVIDIA>>:--expt-relaxed-constexpr>
 )
+# The headers use CUDA runtime and CCCL facilities. CUDA 13 ships CCCL under
+# include/cccl; nvcc adds that directory implicitly, Clang does not. Linking
+# the imported CUDA::cudart target propagates the toolkit include directories
+# to build-tree and installed-package consumers.
+target_link_libraries(cu_managed_library INTERFACE CUDA::cudart)
 
 # Application-runtime target. It adds the global device new/delete header,
 # CUDA launch helpers, main(), and the pinned-thread helper on top of the
@@ -370,6 +557,7 @@ add_test(NAME cu_managed_install_consumer
         -DCONSUMER_BUILD_DIR=${CMAKE_CURRENT_BINARY_DIR}/install_consumer_build
         -DCMAKE_CUDA_COMPILER=${CMAKE_CUDA_COMPILER}
         -DCMAKE_CUDA_ARCHITECTURES=${CMAKE_CUDA_ARCHITECTURES}
+        -DCUDAToolkit_ROOT=${CUDAToolkit_ROOT}
         -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/install_consumer/run.cmake)
 set_tests_properties(cu_managed_install_consumer PROPERTIES
     RESOURCE_LOCK gpu RUN_SERIAL TRUE)
@@ -496,8 +684,8 @@ gtest_discover_tests(test_raw_array_alignment
     DISCOVERY_MODE PRE_TEST)
 
 add_executable(test_atomic tests/test_atomic.cu)
-target_include_directories(test_atomic PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
-target_link_libraries(test_atomic PRIVATE gtest_main Threads::Threads)
+target_link_libraries(test_atomic PRIVATE gtest_main Threads::Threads
+    cu_managed::library)
 gtest_discover_tests(test_atomic
     TEST_PREFIX "test_atomic."
     PROPERTIES RESOURCE_LOCK gpu RUN_SERIAL TRUE

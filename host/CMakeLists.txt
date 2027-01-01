@@ -4,7 +4,7 @@
 
 cmake_minimum_required(VERSION 3.20)
 
-project(cu_managed_host VERSION 0.7.6 LANGUAGES CXX)
+project(cu_managed_host VERSION 0.7.7 LANGUAGES CXX)
 
 include(GNUInstallDirs)
 include(CMakePackageConfigHelpers)
@@ -56,6 +56,7 @@ set(CMH_HOST_DETAIL_HEADERS
     detail/allocation.cuh
     detail/array_header.hpp
     detail/array_ptr.cuh
+    detail/backoff.cuh
     detail/host_fallback.hpp
     detail/lifetime.cuh
     detail/managed_ptr.cuh

@@ -36,6 +36,10 @@ if(DEFINED CMAKE_CUDA_ARCHITECTURES AND
   list(APPEND configure_command
        -DCMAKE_CUDA_ARCHITECTURES=${CMAKE_CUDA_ARCHITECTURES})
 endif()
+if(DEFINED CUDAToolkit_ROOT AND NOT CUDAToolkit_ROOT STREQUAL "")
+  list(APPEND configure_command
+       -DCUDAToolkit_ROOT=${CUDAToolkit_ROOT})
+endif()
 
 execute_process(
   COMMAND ${configure_command}

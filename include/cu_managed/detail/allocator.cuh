@@ -43,6 +43,7 @@
 
 #include <cu_managed/config.hpp>
 #include "heaputils.cuh"
+#include "backoff.cuh"
 
 #include <stdint.h>
 #include <stdio.h>
@@ -50,10 +51,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <type_traits>
-
-#ifndef __CUDA_ARCH__
-#include <thread>
-#endif
 
 namespace cu_managed
 {
@@ -584,11 +581,11 @@ namespace cu_managed
     {
 #if defined(__CUDA_ARCH__)
       const unsigned ns = spin < 8 ? (1u << spin) : 256u;
-      __nanosleep(ns);
 #else
       (void)spin;
-      std::this_thread::yield();
+      const unsigned ns = 0u;
 #endif
+      device_backoff(ns);
     }
 
     /**
@@ -690,6 +687,23 @@ namespace cu_managed
                     }
                     else
                     {
+                      // The page was free when first observed, but is now
+                      // formatted with a chunk size. The last free's reset
+                      // cannot acquire the page lock while this thread holds
+                      // it, so reset an empty chunked page before releasing.
+                      // A live page-based allocation has chunksize >= pagesize
+                      // and must not be touched.
+                      if(resetfreedpages &&
+                         check < static_cast<chunk_size_t>(pagesize))
+                      {
+                        chunk_size_t expected = check;
+                        if(SWatomicCAS(&_ptes[ptetry].chunksize, expected,
+                                       chunk_size_t(0)) == expected)
+                        {
+                          _page[ptetry].init();
+                          SWthreadfence_system();
+                        }
+                      }
                       SWatomicSub((uint*)&_ptes[ptetry].count, pagesize);
                     }
                   }
@@ -867,9 +881,10 @@ namespace cu_managed
       while(SWatomicLoad(&_pagebasedServing) != ticket)
       {
 #if defined(__CUDA_ARCH__)
-        __nanosleep(spins < 8 ? (1u << spins) : 1024u);
+        device_backoff(spins < 8 ? (1u << spins) : 1024u);
 #else
-        std::this_thread::yield();
+        (void)spins;
+        device_backoff(0u);
 #endif
         ++spins;
       }
@@ -982,6 +997,35 @@ namespace cu_managed
     }
 
     /**
+     * Serialize direct allocations per warp on pre-Volta architectures.
+     *
+     * sm_60/sm_61 lack independent thread scheduling. If several lanes of one
+     * warp enter the arena growth try-lock or a page lock together, a lane
+     * that spins waiting for another lane's lock holder can prevent that
+     * holder from making progress. The page-based ticket lock is already
+     * wrapped in warp_serial; this wrapper extends the same guarantee to the
+     * growth loop and to paths where multiple lanes issue non-coalescible
+     * allocations. If at most one lane of the warp has a nonzero request, no
+     * same-warp lock contention is possible and the direct path is used
+     * without serialization. On sm_70+ the wrapper is always a direct call.
+     */
+    __host__ __device__ void* alloc_internal_direct_warp(std::size_t bytes)
+    {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 700
+      const unsigned active = __activemask();
+      const unsigned requesters = __ballot_sync(active, bytes != 0);
+      if((requesters & (requesters - 1u)) == 0u)
+        return alloc_internal_direct(bytes);
+      void* res = 0;
+      warp_serial
+        res = alloc_internal_direct(bytes);
+      return res;
+#else
+      return alloc_internal_direct(bytes);
+#endif
+    }
+
+    /**
      * dealloc_internal_direct frees the memory regions previously acllocted via the heap with coalescing disabled
      * @param mempointer to the memory region to free
      */
@@ -1078,7 +1122,7 @@ namespace cu_managed
         }
       }
 
-      char* myalloc = (char*)alloc_internal_direct(req_size);
+      char* myalloc = (char*)alloc_internal_direct_warp(req_size);
       if (req_size && can_use_coalescing && myalloc != 0)
         *(uint*)myalloc = threadcount;
 
@@ -1413,7 +1457,7 @@ namespace cu_managed
     if(use_coalescing && bytes <= static_cast<std::size_t>(UINT32_MAX))
       return alloc_internal_coalesced(static_cast<uint>(bytes));
 #endif
-    return alloc_internal_direct(bytes);
+    return alloc_internal_direct_warp(bytes);
   }
 
   template<uint pagesize, uint accessblocks, uint regionsize, uint wastefactor,  bool use_coalescing, bool resetfreedpages, class Config>

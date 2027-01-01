@@ -1,6 +1,66 @@
 Change Log / Release Log for cuManaged
 ============================================
 
+**Version 0.7.7 — 2027-01-01**
+
+- Make device contention backoff Pascal-compatible: sm_70 and newer keep using
+  `__nanosleep`, while sm_60/sm_61 use a bounded `clock64()` spin. The allocator
+  growth/page-based ticket locks and `system_mutex` now share the internal
+  `cu_managed/detail/backoff.cuh` helper. System-scope atomics still require
+  compute capability 6.0 or newer.
+- Serialize direct heap allocations per warp on pre-Volta devices
+  (sm_60/sm_61) so multiple lanes cannot deadlock on the arena growth lock or
+  another lane's lock holder. The page-based ticket lock was already
+  `warp_serial`-guarded; the growth path now shares that protection. Skip the
+  serialization when at most one lane of the warp has a nonzero request, since
+  no same-warp lock contention is possible on that path.
+- Document the pre-Volta `system_mutex` restriction: sm_60/sm_61 device code
+  must not contend on the same mutex from multiple lanes of one warp. The
+  `clock64()` backoff is a busy wait and does not provide independent thread
+  scheduling. Add a Pascal-safe one-lane-per-warp host/device mutex test and
+  make the synchronous example use that pattern; the same-warp contention test
+  skips on compute capability below 7.0.
+- Make the default CUDA architecture selection automatic for top-level builds:
+  query the GPUs installed on the build host with `nvidia-smi`, intersect their
+  compute capabilities with the architectures supported by the CUDA Toolkit
+  (`nvcc --list-gpu-arch`), and select every architecture compatible with
+  cuManaged's sm_60 minimum. Unsupported GPUs are reported and ignored; missing
+  detection, cross-compilation, or no compatible GPU falls back to sm_70 for
+  CUDA 12.x and sm_75 for CUDA 13.x. Explicit
+  `-DCMAKE_CUDA_ARCHITECTURES=...` and the `CUDAARCHS` environment variable
+  always win.
+- Remove the hardcoded sm_70 from the CMake presets and honor CMake's
+  `CUDAARCHS` environment variable instead of letting the project default
+  overwrite the value CMake applies after `project()`.
+- Propagate the CUDA toolkit include directories through `CUDA::cudart` on
+  `cu_managed::library` (and therefore `cu_managed::runtime`). This supplies
+  CUDA 13's separate `include/cccl` directory to Clang builds and installed
+  package consumers, where nvcc adds it implicitly.
+- Validate Clang/CUDA combinations during configure: Clang with CUDA 13.x
+  requires CMake 4.5 or newer (4.5.0 and 4.5.2 tested) and Clang 22+, and Clang
+  RDC checks for both
+  `llvm-offload-binary` and `clang-linker-wrapper`. nvcc remains usable with
+  older CMake; CMake 4.2.x emits an obsolete `fatbinary -im` step when Clang is
+  the CUDA compiler. The install-consumer test now forwards `CUDAToolkit_ROOT`
+  so nonstandard toolkit locations work with that check.
+- Document the tested CUDA 12.9 (Pascal/Volta, nvcc and Clang) and CUDA 13.5
+  (sm_75+, nvcc and Clang) toolchain matrix and the CUDA 13 removal of
+  pre-sm_75 offline compilation.
+- Fix a remaining lost page-reset race in `allocChunked`: a fresh-page probe
+  that acquired a page's fill lock after other threads had formatted and
+  emptied that page could release a nonzero `chunksize` without resetting it,
+  leaving the page empty but still formatted. The probe now resets the empty
+  chunked page under the lock (guarded by a `chunksize` CAS so page-based
+  allocations are untouched), preventing `getAvailableBytes()` mismatches and
+  the intermittent `ConcurrentHostDeviceAllocFree` failure.
+- Size the dedicated test heaps for `ConcurrentLargeAllocations` and
+  `HostMultiThreadStress` from the active CPU-thread count when the fixed
+  8 MiB fixture heap is insufficient. The sizing accounts for the largest
+  per-worker working set, PTE/region overhead, region rounding, and
+  fragmentation headroom, so the tests remain valid on hosts with many CPU
+  threads (the 128 KiB `ConcurrentLargeAllocations` configuration previously
+  failed at 24 threads).
+
 **Version 0.7.6 — 2026-12-30**
 
 - Add a unified root `CU_MANAGED_HOST_ONLY` mode so downstream projects can

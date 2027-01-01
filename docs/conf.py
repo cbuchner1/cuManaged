@@ -10,8 +10,8 @@ DOXYGEN_XML = ROOT / "build" / "docs" / "doxygen" / "xml"
 project = "cuManaged"
 author = "Christian Buchner"
 copyright = "2026, Christian Buchner"
-version = "0.7.6"
-release = "0.7.6"
+version = "0.7.7"
+release = "0.7.7"
 
 extensions = [
     "myst_parser",
@@ -40,6 +40,6 @@ myst_heading_anchors = 3
 myst_enable_extensions = ["colon_fence", "deflist"]
 
 html_theme = "furo"
-html_title = "cuManaged 0.7.6 documentation"
+html_title = "cuManaged 0.7.7 documentation"
 html_baseurl = "https://cbuchner1.github.io/cuManaged/"
 html_static_path = []

@@ -22,10 +22,8 @@
 #endif
 
 #include <cu_managed/atomic.cuh>
+#include <cu_managed/detail/backoff.cuh>
 #include <cstdint>
-#ifndef __CUDA_ARCH__
-#include <thread>
-#endif
 
 namespace cu_managed
 {
@@ -33,8 +31,15 @@ namespace cu_managed
    * Non-recursive host/device mutex whose storage can live in managed memory.
    *
    * Host waiters yield the CPU thread; device waiters use exponential backoff
-   * with __nanosleep on sm_70 and newer. The lock is not fair. Do not hold it
-   * across blocking CUDA APIs or indefinitely blocking host operations.
+   * with __nanosleep on sm_70 and newer and a clock64() spin on sm_60/sm_61.
+   * The lock is not fair. Do not hold it across blocking CUDA APIs or
+   * indefinitely blocking host operations.
+   *
+   * Pre-Volta devices (sm_60/sm_61) have no independent thread scheduling.
+   * Device code must not let multiple lanes of one warp contend on the same
+   * mutex: the lane waiting in the spin loop can prevent the lane that must
+   * release the lock from making progress. Use one contender per warp or a
+   * warp-serialized critical section there.
    */
   class system_mutex
   {
@@ -73,13 +78,7 @@ namespace cu_managed
   private:
     __host__ __device__ static void backoff() noexcept
     {
-#if defined(__CUDA_ARCH__)
-#if __CUDA_ARCH__ >= 700
-      __nanosleep(64);
-#endif
-#else
-      std::this_thread::yield();
-#endif
+      detail::device_backoff(64u);
     }
 
     unsigned int state_ = 0;

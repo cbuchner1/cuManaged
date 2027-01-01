@@ -16,8 +16,12 @@
 
 ## About
 
-This is a fork of the ScatterAlloc memory heap that was modernized to also support SM 7.0 and later.
-It was modified to live in managed memory (the heap structure itself as well as the blocks it allocates).
+This is a fork of the ScatterAlloc memory heap that was modernized for CUDA
+architectures from compute capability 6.0 onward. Pascal (sm_60/sm_61) is
+supported with the constraints described in
+[Pascal compatibility](#pascal-compatibility); Volta (sm_70) and newer have
+independent thread scheduling. The heap structure and the blocks it allocates
+live in managed memory.
 
 This also makes the heap usable from the host, allowing entire objects to reside in managed memory so
 they can be shared with the GPU. Code that touches an object from the device must be decorated with
@@ -80,6 +84,9 @@ See [Managed smart pointers](docs/managed-smart-pointers.md) for requirements, a
 See [Memory utilities](docs/memory-utilities.md) and
 [Synchronization](docs/synchronization.md).
 
+See [Pascal compatibility](#pascal-compatibility) for the sm_60/sm_61
+constraints on device `system_mutex` contention and heap allocation.
+
 See [PAPER_DIFFERENCES.md](PAPER_DIFFERENCES.md) for where this implementation differs from the
 ScatterAlloc paper and which differences were inherited from the HZDR fork.
 
@@ -97,6 +104,74 @@ All targets contributing managed/device code to one final link must use the
 same generated `cu_managed::heap_config`. Applications own the global heap
 lifecycle and the opt-in global device `new`/`delete` replacement; libraries
 should use the managed-object path and explicit allocation APIs instead.
+
+CUDA builds require compute capability 6.0 or newer and a CUDA toolkit that
+supports the requested target. Pascal (sm_60/sm_61) and Volta (sm_70) require
+CUDA 12.x; CUDA 13.x supports sm_75 and newer.
+
+When `CMAKE_CUDA_ARCHITECTURES` and the `CUDAARCHS` environment variable are
+unset, a top-level build detects the GPUs installed on the build host with
+`nvidia-smi` and selects every architecture supported by both cuManaged and the
+CUDA Toolkit (`nvcc --list-gpu-arch`). Installed GPUs that are below sm_60 or
+unsupported by the toolkit are reported and ignored. If detection is
+unavailable, the build is cross-compiling, or no compatible GPU is found, the
+portable fallback is 70 for CUDA 12.x and 75 for CUDA 13.x. Explicit
+`CMAKE_CUDA_ARCHITECTURES` values (including `native`) and `CUDAARCHS` always
+win. Detected architectures are normal CMake entries, so both real and virtual
+code is generated for them. Detection is top-level only; subproject builds use
+the parent's architecture setting when present, otherwise the portable
+fallback. Host-only builds target no GPU. See
+[Pascal compatibility](#pascal-compatibility) and [Testing](docs/testing.md)
+for the target and toolchain matrix.
+
+## Pascal compatibility
+
+cuManaged supports CUDA compute capability 6.0 and 6.1 (Pascal) as well as
+compute capability 7.0 and newer (Volta and later). System-scope atomics, which
+the managed heap and the host/device shared-ownership helpers rely on, require
+compute capability 6.0 or newer. Host-only builds have no GPU architecture
+requirement.
+
+| Area | Pascal (sm_60/sm_61) | Volta+ (sm_70+) |
+| --- | --- | --- |
+| System-scope atomics and managed memory | Supported | Supported |
+| Same-warp device `system_mutex` contention | One lane per warp only | Supported |
+| Contention between warps, blocks, SMs, and the host | Supported | Supported |
+| `system_mutex` contention backoff | Bounded `clock64()` spin | `__nanosleep` |
+| Direct device heap allocations | Per-warp serialized; fast path when at most one lane requests | Normal allocator path |
+
+Pascal-specific details:
+
+- A device `system_mutex` must not be contended by multiple lanes of the same
+  warp. Pascal has a single program counter per warp and no independent thread
+  scheduling, so a waiting lane may prevent the lock holder from reaching
+  `unlock()`. This applies to `system_mutex` and the
+  `system_lock_guard`/`dual_system_lock` helpers built on it. Use at most one
+  lane per warp per mutex (for example, lane 0), or aggregate per-warp updates
+  and have one lane apply them under the lock. Contention between different
+  warps, blocks, SMs, and the host is safe. Same-warp contention is supported on
+  sm_70 and newer.
+- The contention backoff is a busy wait on Pascal: `clock64()` spin on
+  sm_60/sm_61 and `__nanosleep` on sm_70+. The lock is not fair.
+- The heap is protected against same-warp lock contention on sm_60/sm_61: its
+  page-based and growth locks are guarded, and direct device allocations are
+  serialized per warp. The direct-allocation serialization is skipped when at
+  most one lane has a nonzero request. The allocator API and heap layout are
+  unchanged.
+- A mutex and its state must be in memory visible to all contending host and
+  device threads, normally managed memory. A device-local mutex cannot provide
+  cross-thread exclusion.
+
+CUDA 13.0 removed offline compilation and library support for architectures
+before compute capability 7.5, so Pascal (sm_60/sm_61) and Volta (sm_70) builds
+require a CUDA 12.x toolkit. The tested CUDA 12.9 toolkit builds the sm_61
+configuration with nvcc and with Clang 23; the heap's Pascal behavior was
+validated on an sm_61 GPU. sm_60 shares the Pascal code path, and sm_70 builds
+are supported by the same toolkit. CUDA 13.x supports only sm_75 and newer. See
+[Synchronization](docs/synchronization.md#pre-volta-pascal-limitation) and
+[Testing](docs/testing.md) for the detailed lock contract, toolchain matrix,
+and test coverage. This section describes cuManaged itself; downstream
+libraries may impose additional architecture or concurrency requirements.
 
 ## Heap size and metadata overhead
 
@@ -177,6 +252,14 @@ The Clang configuration uses `--preset clang`; the GCC/nvcc configuration uses
 [CMake integration](docs/cmake-integration.md) for prerequisites and
 installation.
 
+The presets leave `CMAKE_CUDA_ARCHITECTURES` unset. A top-level build detects
+the installed NVIDIA GPUs and selects all compatible architectures; without a
+compatible GPU it falls back to the portable default (70 for CUDA 12.x, 75 for
+CUDA 13.x). Use `-DCMAKE_CUDA_ARCHITECTURES=...` or set `CUDAARCHS` to
+override (for example `61` for Pascal with CUDA 12.x). The selected values are
+compile targets, not runtime dispatch: a build that targets only sm_70 contains
+no code that can run on an sm_61 GPU.
+
 ## Examples
 
 - Integration example: explicit `heap_scope` + `run_on_pinned_stack` + `Object`-derived container: [examples/integration/main.cu](examples/integration/main.cu)
@@ -205,7 +288,13 @@ Compiler matrix:
 - **CUDA source build:** `CMAKE_CXX_COMPILER` must be Clang 20+ or GCC 11+.
   The CUDA compiler can be Clang 20+ or nvcc. The `clang`, `nvcc` (Clang C++
   with nvcc), and `nvcc-gcc` (GCC C++ with nvcc) presets exercise the maintained
-  combinations. The tested nvcc is CUDA 12.9, which supports C++20 (not C++23).
+  combinations. The tested toolkits are CUDA 12.9 (Pascal/Volta and newer) and
+  CUDA 13.5 (sm_75 and newer); both nvcc and Clang work with CUDA 12.9. With
+  CUDA 13.x, Clang must be 22 or newer and CMake 4.5 or newer (4.5.0 and 4.5.2
+  were tested; CMake 4.2.x emits a legacy Clang device link that CUDA 13
+  rejects); nvcc also works with older CMake versions. Clang RDC additionally
+  needs `llvm-offload-binary` and `clang-linker-wrapper` on PATH. nvcc supports
+  C++20 (not C++23). See [Testing](docs/testing.md) for the full matrix.
 - **Host-only source/package build:** GCC 11+ or Clang 20+, with no CUDA
   Toolkit.
 - **Installed packages** can be consumed by downstream projects using a
