@@ -140,7 +140,7 @@ Change Log / Release Log for cuManaged
 - Removed the deprecated `<cu_managed/managed_ptr.cuh>` forwarding header.
 - Added `HostFallbackObject` for explicit host-fallback object policies.
 - Curated the `cu_managed_host` installed header set and moved it to a host-only include root.
-- Added the compatibility matrix for the codextest/Jacusi and cuSTL consumers.
+- Added the compatibility matrix for the codextest/cuDense and cuSTL consumers.
 
 **Version 0.6.6 — 2026-12-20**
 
@@ -149,7 +149,7 @@ Change Log / Release Log for cuManaged
 - Lower the default `maxPoolPercent` from 90 to 50 for a less aggressive automatic arena reservation.
 - Add the standalone CUDA-free `cu_managed_host` package and target, with a host-fallback smoke test.
 - Add `CU_MANAGED_VERSIONED_INSTALL` and switch CMake package compatibility to `ExactVersion`.
-- Add the compatibility matrix for the codextest/Jacusi and cuSTL consumers.
+- Add the compatibility matrix for the codextest/cuDense and cuSTL consumers.
 
 **Version 0.6.5 — 2026-12-20**
 
